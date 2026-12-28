@@ -1301,3 +1301,29 @@ fn escapes_control_characters_from_the_wrapped_program() {
     assert!(report.contains(r"escape\x1b]0;title\x07\u009b31m\x7f"));
     assert!(report.contains(r"name\x1b[2J\x07.txt"), "{report}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn treats_ipv4_mapped_loopback_as_local() {
+    let listener = LoopbackListener::new();
+    let port = listener
+        .address
+        .rsplit(':')
+        .next()
+        .expect("listener address should have a port");
+    let address = format!("[::ffff:127.0.0.1]:{port}");
+    if std::net::TcpListener::bind("[::]:0").is_err() {
+        eprintln!("skipped: IPv6 is disabled; unit tests cover the classification");
+        return;
+    }
+    let output = runlens_with_env(
+        &fixture_args("network_fixture"),
+        &[("RUNLENS_NETWORK_FIXTURE_ADDR", address.as_str())],
+    );
+
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    assert!(report.contains("::ffff:127.0.0.1"), "{report}");
+    assert!(report.contains("Local connections: 1"), "{report}");
+    assert!(report.contains("Remote connections: 0"), "{report}");
+}
