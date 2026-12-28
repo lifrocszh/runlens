@@ -1274,3 +1274,30 @@ fn forwards_hangup_when_leading_the_terminal_session() {
     let count = signals_received_on_terminal(libc::SIGHUP, SignalSource::Hangup, false);
     assert_eq!(count, 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn escapes_control_characters_from_the_wrapped_program() {
+    let sandbox = TestDirectory::new("escape");
+    let file = sandbox.path.join("name\u{1b}[2J\u{7}.txt");
+    fs::write(&file, "x").expect("fixture file should be written");
+    let output = runlens(&[
+        "/bin/sh",
+        "-c",
+        "exec 3< \"$1\"; sleep 0.3; exit 0",
+        "escape\u{1b}]0;title\u{7}\u{9b}31m\u{7f}",
+        &file.to_string_lossy(),
+    ]);
+
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    assert!(
+        !report
+            .chars()
+            .any(|character| character.is_control() && character != '\n'),
+        "control character in report:\n{report:?}"
+    );
+    // Command line, process tree and file paths each show the escaped form.
+    assert!(report.contains(r"escape\x1b]0;title\x07\u009b31m\x7f"));
+    assert!(report.contains(r"name\x1b[2J\x07.txt"), "{report}");
+}

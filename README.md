@@ -70,6 +70,7 @@ The filesystem boundary defaults to RunLens's current working directory. Observa
 - short-lived activity or inaccessible process metadata may be missed;
 - CPU totals come from the kernel and include short-lived children; for surviving or orphaned descendants, the latest sampled counters are added;
 - peak resident memory is the larger of the highest sampled total and the highest peak of any single process, so a brief peak across several processes may be understated;
+- control characters in commands, process names, and paths are shown escaped (the command's own output is passed through unchanged);
 - macOS permissions may restrict process, file descriptor, or socket metadata;
 - filesystem paths are sampled from open descriptors and do not prove a completed operation;
 - byte totals are aggregate kernel-reported storage I/O and are not path-specific;
