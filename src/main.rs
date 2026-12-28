@@ -1,3 +1,4 @@
+mod child;
 mod filesystem;
 mod formatting;
 mod network;
@@ -48,8 +49,8 @@ fn main() {
 
     install_signal_handlers();
     let boundary = new_observation_boundary();
-    let mut child = match Command::new(program).args(&args[1..]).spawn() {
-        Ok(child) => child,
+    let child_pid = match Command::new(program).args(&args[1..]).spawn() {
+        Ok(child) => child.id(),
         Err(error) => {
             eprintln!(
                 "runlens: failed to launch {:?}: {error} (launch failure; report not produced)",
@@ -59,14 +60,15 @@ fn main() {
         }
     };
     let started = Instant::now();
-    let mut observation = ProcessObservation::new(child.id(), env::current_dir().ok());
+    let own_peak_memory_kib = child::own_peak_memory_kib();
+    let mut observation = ProcessObservation::new(child_pid, env::current_dir().ok());
     observation.observe(&boundary, true);
 
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
+    let (status, usage) = loop {
+        match child::try_wait(child_pid) {
+            Ok(Some(result)) => break result,
             Ok(None) => {
-                forward_pending_signal(child.id());
+                forward_pending_signal(child_pid);
                 observation.observe(&boundary, true);
                 thread::sleep(OBSERVATION_INTERVAL);
             }
@@ -78,6 +80,7 @@ fn main() {
     };
     let duration = started.elapsed();
     observation.observe(&boundary, false);
+    observation.record_kernel_usage(usage, own_peak_memory_kib);
 
     let command = format_command(&args);
     let termination_signal = status_signal(&status);

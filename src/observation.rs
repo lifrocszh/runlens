@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::child::ResourceUsage;
 use crate::filesystem::FilesystemObservation;
 use crate::formatting::{
     MAX_DETAIL_ITEMS, format_duration, format_examples, format_path_examples, pluralize,
@@ -16,6 +17,9 @@ pub(crate) struct ProcessObservation {
     primary: Option<ObservedProcess>,
     descendants: BTreeMap<u32, ObservedProcess>,
     peak_resident_memory_kib: Option<u64>,
+    kernel_usage: Option<ResourceUsage>,
+    /// Highest peak of any single process, if known to be the program's own.
+    kernel_peak_memory_kib: Option<u64>,
     filesystem: FilesystemObservation,
     network: NetworkObservation,
     limitations: ObservationLimitations,
@@ -63,16 +67,24 @@ pub(crate) struct NetworkSnapshot {
 struct ObservedProcess {
     info: ProcessInfo,
     depth: usize,
+    /// Parent in the latest snapshot; `info` keeps the original one for display.
+    current_parent_pid: u32,
+    /// Whether the latest snapshot still contained this process.
+    present: bool,
 }
 
 #[derive(Clone)]
 pub(crate) struct ProcessInfo {
     pub(crate) pid: u32,
     pub(crate) parent_pid: u32,
+    /// Distinguishes processes that reuse a PID; only comparable for equality.
+    pub(crate) start_time: Option<u64>,
     pub(crate) state: char,
     pub(crate) command: String,
     pub(crate) user_cpu_nanos: Option<u64>,
     pub(crate) system_cpu_nanos: Option<u64>,
+    /// User and system CPU of children this process has already waited for.
+    pub(crate) reaped_cpu_nanos: Option<(u64, u64)>,
     pub(crate) resident_memory_kib: Option<u64>,
     pub(crate) read_storage_bytes: Option<u64>,
     pub(crate) write_storage_bytes: Option<u64>,
@@ -85,6 +97,8 @@ impl ProcessObservation {
             primary: None,
             descendants: BTreeMap::new(),
             peak_resident_memory_kib: None,
+            kernel_usage: None,
+            kernel_peak_memory_kib: None,
             filesystem: FilesystemObservation::new(working_directory),
             network: NetworkObservation::new(),
             limitations: ObservationLimitations::default(),
@@ -120,10 +134,7 @@ impl ProcessObservation {
             match &mut self.primary {
                 Some(primary) => primary.update(info),
                 None => {
-                    self.primary = Some(ObservedProcess {
-                        info: info.clone(),
-                        depth: 0,
-                    });
+                    self.primary = Some(ObservedProcess::new(info, 0));
                 }
             }
         }
@@ -157,16 +168,23 @@ impl ProcessObservation {
                 match self.descendants.get_mut(child_pid) {
                     Some(descendant) => descendant.update(info),
                     None => {
-                        self.descendants.insert(
-                            *child_pid,
-                            ObservedProcess {
-                                info: info.clone(),
-                                depth,
-                            },
-                        );
+                        self.descendants
+                            .insert(*child_pid, ObservedProcess::new(info, depth));
                     }
                 }
                 pending.push((*child_pid, depth));
+            }
+        }
+
+        for (pid, descendant) in &mut self.descendants {
+            let current = processes
+                .get(pid)
+                .filter(|info| info.start_time == descendant.info.start_time);
+            descendant.present = current.is_some() || snapshot.unreadable_pids.contains(pid);
+            if let Some(info) = current {
+                // The walk above misses processes whose parent has exited.
+                descendant.update(info);
+                descendant.current_parent_pid = info.parent_pid;
             }
         }
 
@@ -185,6 +203,15 @@ impl ProcessObservation {
         self.network.observe(boundary, &processes, &current_tree);
         self.limitations.filesystem |= self.filesystem.is_limited();
         self.limitations.network |= self.network.is_limited();
+    }
+
+    /// Adds the totals the kernel returned when the wrapped program was reaped.
+    /// Call after the final `observe`.
+    pub(crate) fn record_kernel_usage(&mut self, usage: ResourceUsage, own_peak_memory_kib: u64) {
+        // A maximum within RunLens's own size may be RunLens's, inherited before `exec`.
+        self.kernel_peak_memory_kib =
+            Some(usage.max_resident_memory_kib).filter(|maximum| *maximum > own_peak_memory_kib);
+        self.kernel_usage = Some(usage);
     }
 
     pub(crate) fn print_report<B: ObservationBoundary>(
@@ -287,24 +314,19 @@ impl ProcessObservation {
 
     fn print_resource_report(&self) {
         eprintln!("  Resource usage:");
-        let user_cpu = (!self.limitations.resources)
-            .then(|| self.aggregate_cpu_millis(true))
-            .flatten();
-        match user_cpu {
+        match self.aggregate_cpu_millis(true) {
             Some(milliseconds) => eprintln!("    Aggregate user CPU: {milliseconds} ms"),
             None => eprintln!("    Aggregate user CPU: unavailable"),
         }
-        let system_cpu = (!self.limitations.resources)
-            .then(|| self.aggregate_cpu_millis(false))
-            .flatten();
-        match system_cpu {
+        match self.aggregate_cpu_millis(false) {
             Some(milliseconds) => eprintln!("    Aggregate system CPU: {milliseconds} ms"),
             None => eprintln!("    Aggregate system CPU: unavailable"),
         }
-        match (!self.limitations.resources)
-            .then_some(self.peak_resident_memory_kib)
-            .flatten()
-        {
+        // The kernel's peak holds even when a process could not be sampled.
+        let sampled_peak = self
+            .peak_resident_memory_kib
+            .filter(|_| !self.limitations.resources);
+        match sampled_peak.max(self.kernel_peak_memory_kib) {
             Some(kib) => eprintln!("    Peak aggregate resident memory: {kib} KiB"),
             None => eprintln!("    Peak aggregate resident memory: unavailable"),
         }
@@ -429,21 +451,47 @@ impl ProcessObservation {
         }
     }
 
+    /// CPU used by the wrapped program and its descendants.
+    ///
+    /// The kernel total covers everything that was waited for, however short-lived.
+    /// Descendants that survived or were orphaned are missing from it, so their
+    /// last sampled counters are added.
     fn aggregate_cpu_millis(&self, user: bool) -> Option<u64> {
-        self.primary.as_ref()?;
-        let nanos = self
+        let usage = self.kernel_usage?;
+        let mut total = if user {
+            usage.user_cpu_nanos
+        } else {
+            usage.system_cpu_nanos
+        };
+        for descendant in self.descendants.values() {
+            if self.was_waited_for(descendant) {
+                continue;
+            }
+            let (reaped_user, reaped_system) = descendant.info.reaped_cpu_nanos.unwrap_or((0, 0));
+            total = total
+                .checked_add(descendant.cpu_nanos(user)?)?
+                .checked_add(if user { reaped_user } else { reaped_system })?;
+        }
+
+        // A parent that ignores SIGCHLD leaves its children out of the kernel total,
+        // so never report less than the samples show.
+        let sampled = self
             .primary
             .iter()
             .chain(self.descendants.values())
-            .try_fold(0_u64, |total, process| {
-                let process_ticks = if user {
-                    process.info.user_cpu_nanos?
-                } else {
-                    process.info.system_cpu_nanos?
-                };
-                total.checked_add(process_ticks)
-            })?;
-        nanos.checked_div(1_000_000)
+            .filter_map(|process| process.cpu_nanos(user))
+            .fold(0_u64, u64::saturating_add);
+        Some(total.max(sampled) / 1_000_000)
+    }
+
+    /// Whether the descendant exited under a parent in the observed tree, which
+    /// puts its usage in that parent's total.
+    fn was_waited_for(&self, descendant: &ObservedProcess) -> bool {
+        !descendant.present
+            && (descendant.current_parent_pid == self.root_pid
+                || self
+                    .descendants
+                    .contains_key(&descendant.current_parent_pid))
     }
 
     fn update_peak_memory(
@@ -468,14 +516,35 @@ impl ProcessObservation {
 }
 
 impl ObservedProcess {
+    fn new(info: &ProcessInfo, depth: usize) -> Self {
+        Self {
+            info: info.clone(),
+            depth,
+            current_parent_pid: info.parent_pid,
+            present: true,
+        }
+    }
+
+    fn cpu_nanos(&self, user: bool) -> Option<u64> {
+        if user {
+            self.info.user_cpu_nanos
+        } else {
+            self.info.system_cpu_nanos
+        }
+    }
+
     fn update(&mut self, info: &ProcessInfo) {
         self.info.state = info.state;
+        self.info.start_time = info.start_time;
         self.info.command.clone_from(&info.command);
         if info.user_cpu_nanos.is_some() {
             self.info.user_cpu_nanos = info.user_cpu_nanos;
         }
         if info.system_cpu_nanos.is_some() {
             self.info.system_cpu_nanos = info.system_cpu_nanos;
+        }
+        if info.reaped_cpu_nanos.is_some() {
+            self.info.reaped_cpu_nanos = info.reaped_cpu_nanos;
         }
         if info.resident_memory_kib.is_some() {
             self.info.resident_memory_kib = info.resident_memory_kib;

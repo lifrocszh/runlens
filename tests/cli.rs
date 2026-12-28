@@ -963,3 +963,145 @@ fn reports_stable_sections_and_actionable_findings_for_complete_fixture() {
         "report should contain semantic summaries, not raw events:\n{report}"
     );
 }
+
+#[cfg(unix)]
+fn fixture_args(name: &str) -> Vec<String> {
+    let fixture = std::env::current_exe()
+        .expect("test executable should be available")
+        .to_string_lossy()
+        .into_owned();
+    vec![
+        fixture,
+        "--exact".to_owned(),
+        name.to_owned(),
+        "--nocapture".to_owned(),
+    ]
+}
+
+/// Runs a command directly and returns the CPU milliseconds the kernel charged
+/// to it and the descendants it waited for.
+#[cfg(unix)]
+fn kernel_cpu_millis(args: &[&str]) -> u64 {
+    let pid = Command::new(args[0])
+        .args(&args[1..])
+        .spawn()
+        .expect("CPU fixture should start")
+        .id() as libc::pid_t;
+    let mut status = 0;
+    let mut usage = unsafe { std::mem::zeroed::<libc::rusage>() };
+    assert_eq!(
+        unsafe { libc::wait4(pid, &mut status, 0, &mut usage) },
+        pid,
+        "CPU fixture should be waited for"
+    );
+    assert_eq!(status, 0, "CPU fixture should succeed");
+    let millis = |time: libc::timeval| time.tv_sec as u64 * 1_000 + time.tv_usec as u64 / 1_000;
+    millis(usage.ru_utime) + millis(usage.ru_stime)
+}
+
+#[cfg(unix)]
+fn reported_cpu_millis(report: &str) -> u64 {
+    resource_value(report, "Aggregate user CPU: ", "ms").expect("user CPU should be available")
+        + resource_value(report, "Aggregate system CPU: ", "ms")
+            .expect("system CPU should be available")
+}
+
+#[cfg(unix)]
+const BURN: &str = "awk 'BEGIN { for (i = 0; i < 4000000; i++) total += i }'";
+
+#[cfg(unix)]
+#[test]
+fn counts_cpu_of_short_lived_children() {
+    // Each child is far shorter than the 50 ms sampling interval.
+    let script = "i=0; while [ $i -lt 40 ]; do \
+                  awk 'BEGIN { for (i = 0; i < 150000; i++) total += i }'; \
+                  i=$((i + 1)); done";
+    let expected = kernel_cpu_millis(&["/bin/sh", "-c", script]);
+    let output = runlens(&["/bin/sh", "-c", script]);
+
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    let reported = reported_cpu_millis(&report);
+    assert!(
+        reported * 2 >= expected,
+        "reported {reported} ms of about {expected} ms:\n{report}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn does_not_count_waited_children_twice() {
+    // Long enough to be sampled as well as included in the kernel's total.
+    let expected = kernel_cpu_millis(&["/bin/sh", "-c", &format!("{BURN}; true")]);
+    let output = runlens(&["/bin/sh", "-c", &format!("{BURN}; true")]);
+
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    let reported = reported_cpu_millis(&report);
+    assert!(
+        reported * 2 >= expected && reported * 2 <= expected * 3,
+        "reported {reported} ms of about {expected} ms:\n{report}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn counts_cpu_of_surviving_descendants() {
+    // The survivor is never waited for, so the root's kernel total excludes both
+    // it and the children it reaped. The short-lived children can only be seen in
+    // the survivor's own reaped-children counters.
+    let sandbox = TestDirectory::new("survivor-cpu");
+    let marker = sandbox.path.join("survivor.pid");
+    let done = sandbox.path.join("done");
+    let _cleanup = SurvivorCleanup::new(marker.clone());
+    let burn = "i=0; while [ $i -lt 40 ]; do \
+                awk 'BEGIN { for (i = 0; i < 150000; i++) total += i }'; \
+                i=$((i + 1)); done";
+    let expected = kernel_cpu_millis(&["/bin/sh", "-c", burn]);
+    let script = format!(
+        "/bin/sh -c '{}; : > \"$1\"; exec sleep 30' survivor \"$2\" >/dev/null 2>&1 & \
+         printf '%s' $! > \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.05; done; sleep 0.1",
+        burn.replace('\'', "'\\''")
+    );
+    let output = runlens(&[
+        "/bin/sh",
+        "-c",
+        &script,
+        "survivor-cpu",
+        &marker.to_string_lossy(),
+        &done.to_string_lossy(),
+    ]);
+
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    assert!(report.contains("Surviving descendants: 1"), "{report}");
+    let reported = reported_cpu_millis(&report);
+    assert!(
+        reported * 2 >= expected,
+        "reported {reported} ms of about {expected} ms:\n{report}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn memory_fixture() {
+    if std::env::var_os("RUNLENS_MEMORY_FIXTURE").is_none() {
+        return;
+    }
+    let mut block = vec![0_u8; 96 * 1024 * 1024];
+    for page in block.chunks_mut(4096) {
+        page[0] = 1;
+    }
+    std::hint::black_box(&block);
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_peak_memory_reached_between_samples() {
+    let args = fixture_args("memory_fixture");
+    let output = runlens_with_env(&args, &[("RUNLENS_MEMORY_FIXTURE", "1")]);
+
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    let peak = resource_value(&report, "Peak aggregate resident memory: ", "KiB")
+        .expect("peak memory should be available");
+    assert!(peak >= 96 * 1024, "peak was {peak} KiB:\n{report}");
+}

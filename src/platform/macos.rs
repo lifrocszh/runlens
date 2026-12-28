@@ -216,6 +216,10 @@ fn read_process_info(pid: u32) -> Option<ProcessInfo> {
     Some(ProcessInfo {
         pid,
         parent_pid: bsd.pbi_ppid,
+        start_time: bsd
+            .pbi_start_tvsec
+            .checked_mul(1_000_000)
+            .and_then(|micros| micros.checked_add(bsd.pbi_start_tvusec)),
         state: match bsd.pbi_status {
             5 => 'Z', // SZOMB
             4 => 'T', // SSTOP
@@ -229,6 +233,8 @@ fn read_process_info(pid: u32) -> Option<ProcessInfo> {
         system_cpu_nanos: task
             .as_ref()
             .and_then(|task| mach_to_nanos(task.pti_total_system, timebase)),
+        // Not collected: CPU of children reaped by a surviving process is missed.
+        reaped_cpu_nanos: None,
         resident_memory_kib: task.as_ref().map(|task| task.pti_resident_size / 1024),
         read_storage_bytes: usage.as_ref().map(|usage| usage.ri_diskio_bytesread),
         write_storage_bytes: usage.as_ref().map(|usage| usage.ri_diskio_byteswritten),

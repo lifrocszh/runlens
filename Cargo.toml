@@ -14,6 +14,8 @@ exclude = [".scratch/", "AGENTS.md", "docs/"]
 name = "runlens"
 path = "src/main.rs"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 libproc = "0.14.11"
