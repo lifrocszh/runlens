@@ -1105,3 +1105,172 @@ fn reports_peak_memory_reached_between_samples() {
         .expect("peak memory should be available");
     assert!(peak >= 96 * 1024, "peak was {peak} KiB:\n{report}");
 }
+
+#[cfg(target_os = "linux")]
+static FIXTURE_SIGNALS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(target_os = "linux")]
+extern "C" fn count_fixture_signal(_signal: c_int) {
+    FIXTURE_SIGNALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Counts deliveries of one signal, then writes the count to a file.
+#[cfg(target_os = "linux")]
+#[test]
+fn signal_count_fixture() {
+    let Ok(directory) = std::env::var("RUNLENS_SIGNAL_FIXTURE_DIRECTORY") else {
+        return;
+    };
+    let directory = PathBuf::from(directory);
+    let signal = std::env::var("RUNLENS_SIGNAL_FIXTURE_SIGNAL")
+        .expect("signal fixture should know its signal")
+        .parse::<c_int>()
+        .expect("signal fixture signal should be numeric");
+    if std::env::var_os("RUNLENS_SIGNAL_FIXTURE_OWN_GROUP").is_some() {
+        assert_eq!(unsafe { libc::setpgid(0, 0) }, 0);
+    }
+    let handler = count_fixture_signal as extern "C" fn(c_int);
+    unsafe { libc::signal(signal, handler as libc::sighandler_t) };
+    fs::write(directory.join("ready"), "").expect("signal fixture should report readiness");
+
+    let count = || FIXTURE_SIGNALS.load(std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..500 {
+        if count() > 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Leave time for a duplicate, which RunLens would send within one interval.
+    for _ in 0..50 {
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(directory.join("count"), count().to_string())
+        .expect("signal fixture should record its count");
+}
+
+#[cfg(target_os = "linux")]
+enum SignalSource {
+    /// Type this character on the controlling terminal.
+    Key(u8),
+    /// Close the terminal.
+    Hangup,
+    /// Send the signal to the RunLens process only.
+    Kill,
+}
+
+/// Runs the counting fixture under RunLens on its own terminal and returns how
+/// many times the fixture received `signal`.
+#[cfg(target_os = "linux")]
+fn signals_received_on_terminal(signal: c_int, source: SignalSource, own_group: bool) -> u32 {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+
+    let sandbox = TestDirectory::new("terminal-signal");
+    let (mut master, mut slave) = (-1, -1);
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        },
+        0,
+        "pseudo-terminal should open"
+    );
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    // Only the test may hold the master, or closing it would not hang up.
+    unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_runlens"));
+    command
+        .args(fixture_args("signal_count_fixture"))
+        .env("RUNLENS_SIGNAL_FIXTURE_DIRECTORY", &sandbox.path)
+        .env("RUNLENS_SIGNAL_FIXTURE_SIGNAL", signal.to_string())
+        .stdin(Stdio::from(slave))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if own_group {
+        command.env("RUNLENS_SIGNAL_FIXTURE_OWN_GROUP", "1");
+    }
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut runlens = command.spawn().expect("runlens should start on a terminal");
+    drop(command);
+
+    let ready = sandbox.path.join("ready");
+    for _ in 0..500 {
+        if ready.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready.exists(), "signal fixture should become ready");
+
+    let mut master = Some(fs::File::from(master));
+    match source {
+        SignalSource::Key(key) => master
+            .as_mut()
+            .expect("terminal should be open")
+            .write_all(&[key])
+            .expect("key should be typed"),
+        SignalSource::Hangup => master = None,
+        SignalSource::Kill => {
+            assert_eq!(
+                unsafe { libc::kill(runlens.id() as libc::pid_t, signal) },
+                0
+            );
+        }
+    }
+    runlens.wait().expect("runlens should finish");
+    drop(master);
+    fs::read_to_string(sandbox.path.join("count"))
+        .expect("signal fixture should record its count")
+        .parse()
+        .expect("signal count should be numeric")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn delivers_terminal_interrupt_once() {
+    let count = signals_received_on_terminal(libc::SIGINT, SignalSource::Key(0x03), false);
+    assert_eq!(count, 1, "Ctrl-C should reach the program once");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn delivers_terminal_quit_once() {
+    let count = signals_received_on_terminal(libc::SIGQUIT, SignalSource::Key(0x1c), false);
+    assert_eq!(count, 1, "Ctrl-\\ should reach the program once");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forwards_terminal_interrupt_to_program_in_another_process_group() {
+    // The terminal signals only RunLens's group, so RunLens has to pass it on.
+    let count = signals_received_on_terminal(libc::SIGINT, SignalSource::Key(0x03), true);
+    assert_eq!(count, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forwards_interrupt_sent_only_to_runlens() {
+    let count = signals_received_on_terminal(libc::SIGINT, SignalSource::Kill, false);
+    assert_eq!(count, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forwards_hangup_when_leading_the_terminal_session() {
+    // A hangup is first sent to the session leader alone, which here is RunLens.
+    let count = signals_received_on_terminal(libc::SIGHUP, SignalSource::Hangup, false);
+    assert_eq!(count, 1);
+}

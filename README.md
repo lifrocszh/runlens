@@ -63,6 +63,8 @@ Shell syntax is not interpreted implicitly. Invoke a shell explicitly when neede
 
 ## Report notes
 
+On Linux, Ctrl-C and other terminal signals reach the wrapped command once. Signals sent to RunLens alone are forwarded. On macOS, RunLens cannot tell the two apart, so the wrapped command may receive a terminal signal twice.
+
 The filesystem boundary defaults to RunLens's current working directory. Observation uses `/proc` on Linux and native process metadata on macOS. Both backends are best-effort:
 
 - short-lived activity or inaccessible process metadata may be missed;
