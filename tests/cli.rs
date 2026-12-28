@@ -963,3 +963,367 @@ fn reports_stable_sections_and_actionable_findings_for_complete_fixture() {
         "report should contain semantic summaries, not raw events:\n{report}"
     );
 }
+
+#[cfg(unix)]
+fn fixture_args(name: &str) -> Vec<String> {
+    let fixture = std::env::current_exe()
+        .expect("test executable should be available")
+        .to_string_lossy()
+        .into_owned();
+    vec![
+        fixture,
+        "--exact".to_owned(),
+        name.to_owned(),
+        "--nocapture".to_owned(),
+    ]
+}
+
+/// Runs a command directly and returns the CPU milliseconds the kernel charged
+/// to it and the descendants it waited for.
+#[cfg(unix)]
+fn kernel_cpu_millis(args: &[&str]) -> u64 {
+    let pid = Command::new(args[0])
+        .args(&args[1..])
+        .spawn()
+        .expect("CPU fixture should start")
+        .id() as libc::pid_t;
+    let mut status = 0;
+    let mut usage = unsafe { std::mem::zeroed::<libc::rusage>() };
+    assert_eq!(
+        unsafe { libc::wait4(pid, &mut status, 0, &mut usage) },
+        pid,
+        "CPU fixture should be waited for"
+    );
+    assert_eq!(status, 0, "CPU fixture should succeed");
+    let millis = |time: libc::timeval| time.tv_sec as u64 * 1_000 + time.tv_usec as u64 / 1_000;
+    millis(usage.ru_utime) + millis(usage.ru_stime)
+}
+
+#[cfg(unix)]
+fn reported_cpu_millis(report: &str) -> u64 {
+    resource_value(report, "Aggregate user CPU: ", "ms").expect("user CPU should be available")
+        + resource_value(report, "Aggregate system CPU: ", "ms")
+            .expect("system CPU should be available")
+}
+
+#[cfg(unix)]
+const BURN: &str = "awk 'BEGIN { for (i = 0; i < 4000000; i++) total += i }'";
+
+#[cfg(unix)]
+#[test]
+fn counts_cpu_of_short_lived_children() {
+    // Each child is far shorter than the 50 ms sampling interval.
+    let script = "i=0; while [ $i -lt 40 ]; do \
+                  awk 'BEGIN { for (i = 0; i < 150000; i++) total += i }'; \
+                  i=$((i + 1)); done";
+    let expected = kernel_cpu_millis(&["/bin/sh", "-c", script]);
+    let output = runlens(&["/bin/sh", "-c", script]);
+
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    let reported = reported_cpu_millis(&report);
+    assert!(
+        reported * 2 >= expected,
+        "reported {reported} ms of about {expected} ms:\n{report}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn does_not_count_waited_children_twice() {
+    // Long enough to be sampled as well as included in the kernel's total.
+    let expected = kernel_cpu_millis(&["/bin/sh", "-c", &format!("{BURN}; true")]);
+    let output = runlens(&["/bin/sh", "-c", &format!("{BURN}; true")]);
+
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    let reported = reported_cpu_millis(&report);
+    assert!(
+        reported * 2 >= expected && reported * 2 <= expected * 3,
+        "reported {reported} ms of about {expected} ms:\n{report}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn counts_cpu_of_surviving_descendants() {
+    // The survivor is never waited for, so the root's kernel total excludes both
+    // it and the children it reaped. The short-lived children can only be seen in
+    // the survivor's own reaped-children counters.
+    let sandbox = TestDirectory::new("survivor-cpu");
+    let marker = sandbox.path.join("survivor.pid");
+    let done = sandbox.path.join("done");
+    let _cleanup = SurvivorCleanup::new(marker.clone());
+    let burn = "i=0; while [ $i -lt 40 ]; do \
+                awk 'BEGIN { for (i = 0; i < 150000; i++) total += i }'; \
+                i=$((i + 1)); done";
+    let expected = kernel_cpu_millis(&["/bin/sh", "-c", burn]);
+    let script = format!(
+        "/bin/sh -c '{}; : > \"$1\"; exec sleep 30' survivor \"$2\" >/dev/null 2>&1 & \
+         printf '%s' $! > \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.05; done; sleep 0.1",
+        burn.replace('\'', "'\\''")
+    );
+    let output = runlens(&[
+        "/bin/sh",
+        "-c",
+        &script,
+        "survivor-cpu",
+        &marker.to_string_lossy(),
+        &done.to_string_lossy(),
+    ]);
+
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    assert!(report.contains("Surviving descendants: 1"), "{report}");
+    let reported = reported_cpu_millis(&report);
+    assert!(
+        reported * 2 >= expected,
+        "reported {reported} ms of about {expected} ms:\n{report}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn memory_fixture() {
+    if std::env::var_os("RUNLENS_MEMORY_FIXTURE").is_none() {
+        return;
+    }
+    let mut block = vec![0_u8; 96 * 1024 * 1024];
+    for page in block.chunks_mut(4096) {
+        page[0] = 1;
+    }
+    std::hint::black_box(&block);
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_peak_memory_reached_between_samples() {
+    let args = fixture_args("memory_fixture");
+    let output = runlens_with_env(&args, &[("RUNLENS_MEMORY_FIXTURE", "1")]);
+
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    let peak = resource_value(&report, "Peak aggregate resident memory: ", "KiB")
+        .expect("peak memory should be available");
+    assert!(peak >= 96 * 1024, "peak was {peak} KiB:\n{report}");
+}
+
+#[cfg(target_os = "linux")]
+static FIXTURE_SIGNALS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(target_os = "linux")]
+extern "C" fn count_fixture_signal(_signal: c_int) {
+    FIXTURE_SIGNALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Counts deliveries of one signal, then writes the count to a file.
+#[cfg(target_os = "linux")]
+#[test]
+fn signal_count_fixture() {
+    let Ok(directory) = std::env::var("RUNLENS_SIGNAL_FIXTURE_DIRECTORY") else {
+        return;
+    };
+    let directory = PathBuf::from(directory);
+    let signal = std::env::var("RUNLENS_SIGNAL_FIXTURE_SIGNAL")
+        .expect("signal fixture should know its signal")
+        .parse::<c_int>()
+        .expect("signal fixture signal should be numeric");
+    if std::env::var_os("RUNLENS_SIGNAL_FIXTURE_OWN_GROUP").is_some() {
+        assert_eq!(unsafe { libc::setpgid(0, 0) }, 0);
+    }
+    let handler = count_fixture_signal as extern "C" fn(c_int);
+    unsafe { libc::signal(signal, handler as libc::sighandler_t) };
+    fs::write(directory.join("ready"), "").expect("signal fixture should report readiness");
+
+    let count = || FIXTURE_SIGNALS.load(std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..500 {
+        if count() > 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Leave time for a duplicate, which RunLens would send within one interval.
+    for _ in 0..50 {
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(directory.join("count"), count().to_string())
+        .expect("signal fixture should record its count");
+}
+
+#[cfg(target_os = "linux")]
+enum SignalSource {
+    /// Type this character on the controlling terminal.
+    Key(u8),
+    /// Close the terminal.
+    Hangup,
+    /// Send the signal to the RunLens process only.
+    Kill,
+}
+
+/// Runs the counting fixture under RunLens on its own terminal and returns how
+/// many times the fixture received `signal`.
+#[cfg(target_os = "linux")]
+fn signals_received_on_terminal(signal: c_int, source: SignalSource, own_group: bool) -> u32 {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+
+    let sandbox = TestDirectory::new("terminal-signal");
+    let (mut master, mut slave) = (-1, -1);
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        },
+        0,
+        "pseudo-terminal should open"
+    );
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    // Only the test may hold the master, or closing it would not hang up.
+    unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_runlens"));
+    command
+        .args(fixture_args("signal_count_fixture"))
+        .env("RUNLENS_SIGNAL_FIXTURE_DIRECTORY", &sandbox.path)
+        .env("RUNLENS_SIGNAL_FIXTURE_SIGNAL", signal.to_string())
+        .stdin(Stdio::from(slave))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if own_group {
+        command.env("RUNLENS_SIGNAL_FIXTURE_OWN_GROUP", "1");
+    }
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut runlens = command.spawn().expect("runlens should start on a terminal");
+    drop(command);
+
+    let ready = sandbox.path.join("ready");
+    for _ in 0..500 {
+        if ready.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready.exists(), "signal fixture should become ready");
+
+    let mut master = Some(fs::File::from(master));
+    match source {
+        SignalSource::Key(key) => master
+            .as_mut()
+            .expect("terminal should be open")
+            .write_all(&[key])
+            .expect("key should be typed"),
+        SignalSource::Hangup => master = None,
+        SignalSource::Kill => {
+            assert_eq!(
+                unsafe { libc::kill(runlens.id() as libc::pid_t, signal) },
+                0
+            );
+        }
+    }
+    runlens.wait().expect("runlens should finish");
+    drop(master);
+    fs::read_to_string(sandbox.path.join("count"))
+        .expect("signal fixture should record its count")
+        .parse()
+        .expect("signal count should be numeric")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn delivers_terminal_interrupt_once() {
+    let count = signals_received_on_terminal(libc::SIGINT, SignalSource::Key(0x03), false);
+    assert_eq!(count, 1, "Ctrl-C should reach the program once");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn delivers_terminal_quit_once() {
+    let count = signals_received_on_terminal(libc::SIGQUIT, SignalSource::Key(0x1c), false);
+    assert_eq!(count, 1, "Ctrl-\\ should reach the program once");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forwards_terminal_interrupt_to_program_in_another_process_group() {
+    // The terminal signals only RunLens's group, so RunLens has to pass it on.
+    let count = signals_received_on_terminal(libc::SIGINT, SignalSource::Key(0x03), true);
+    assert_eq!(count, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forwards_interrupt_sent_only_to_runlens() {
+    let count = signals_received_on_terminal(libc::SIGINT, SignalSource::Kill, false);
+    assert_eq!(count, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forwards_hangup_when_leading_the_terminal_session() {
+    // A hangup is first sent to the session leader alone, which here is RunLens.
+    let count = signals_received_on_terminal(libc::SIGHUP, SignalSource::Hangup, false);
+    assert_eq!(count, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn escapes_control_characters_from_the_wrapped_program() {
+    let sandbox = TestDirectory::new("escape");
+    let file = sandbox.path.join("name\u{1b}[2J\u{7}.txt");
+    fs::write(&file, "x").expect("fixture file should be written");
+    let output = runlens(&[
+        "/bin/sh",
+        "-c",
+        "exec 3< \"$1\"; sleep 0.3; exit 0",
+        "escape\u{1b}]0;title\u{7}\u{9b}31m\u{7f}",
+        &file.to_string_lossy(),
+    ]);
+
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    assert!(
+        !report
+            .chars()
+            .any(|character| character.is_control() && character != '\n'),
+        "control character in report:\n{report:?}"
+    );
+    // Command line, process tree and file paths each show the escaped form.
+    assert!(report.contains(r"escape\x1b]0;title\x07\u009b31m\x7f"));
+    assert!(report.contains(r"name\x1b[2J\x07.txt"), "{report}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn treats_ipv4_mapped_loopback_as_local() {
+    let listener = LoopbackListener::new();
+    let port = listener
+        .address
+        .rsplit(':')
+        .next()
+        .expect("listener address should have a port");
+    let address = format!("[::ffff:127.0.0.1]:{port}");
+    if std::net::TcpListener::bind("[::]:0").is_err() {
+        eprintln!("skipped: IPv6 is disabled; unit tests cover the classification");
+        return;
+    }
+    let output = runlens_with_env(
+        &fixture_args("network_fixture"),
+        &[("RUNLENS_NETWORK_FIXTURE_ADDR", address.as_str())],
+    );
+
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    assert!(report.contains("::ffff:127.0.0.1"), "{report}");
+    assert!(report.contains("Local connections: 1"), "{report}");
+    assert!(report.contains("Remote connections: 0"), "{report}");
+}

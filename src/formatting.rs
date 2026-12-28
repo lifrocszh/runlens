@@ -100,7 +100,33 @@ fn format_argument(argument: &OsStr) -> String {
         return text.into_owned();
     }
 
+    if text.chars().any(char::is_control) {
+        // ANSI-C quoting keeps the command unambiguous and safe to paste.
+        let quoted = text.replace('\\', "\\\\").replace('\'', "\\'");
+        return format!("$'{}'", escape_control_characters(&quoted));
+    }
+
     format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Makes control characters visible so that they cannot drive the terminal.
+fn escape_control_characters(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            character if character.is_ascii_control() => {
+                escaped.push_str(&format!("\\x{:02x}", u32::from(character)));
+            }
+            character if character.is_control() => {
+                escaped.push_str(&format!("\\u{:04x}", u32::from(character)));
+            }
+            character => escaped.push(character),
+        }
+    }
+    escaped
 }
 
 pub(crate) fn signal_name(signal: i32) -> &'static str {
@@ -113,13 +139,36 @@ pub(crate) fn signal_name(signal: i32) -> &'static str {
     }
 }
 
+/// Cleans text from the wrapped program for a one-line report entry: line breaks
+/// and tabs become spaces, other control characters are escaped.
 pub(crate) fn sanitize_process_text(text: &str) -> String {
-    text.chars()
-        .map(|character| match character {
-            '\n' => ' ',
-            '\r' => ' ',
-            '\t' => ' ',
-            character => character,
-        })
-        .collect()
+    escape_control_characters(&text.replace(['\n', '\r', '\t'], " "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_every_control_character() {
+        let controls = (0..=0x9f_u32)
+            .filter_map(char::from_u32)
+            .filter(|character| character.is_control())
+            .collect::<String>();
+        for output in [
+            sanitize_process_text(&controls),
+            format_command(&[controls.as_str()]),
+        ] {
+            assert!(!output.chars().any(char::is_control), "{output:?}");
+        }
+        assert_eq!(sanitize_process_text("a\nb\x1b[31m é"), r"a b\x1b[31m é");
+    }
+
+    #[test]
+    fn quotes_arguments_with_control_characters_for_the_shell() {
+        assert_eq!(
+            format_command(&["printf", "it's \\ \x1b[0m\n", "it's"]),
+            r"printf $'it\'s \\ \x1b[0m\n' 'it'\''s'"
+        );
+    }
 }

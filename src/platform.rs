@@ -168,14 +168,11 @@ fn read_process_info(pid: u32) -> Option<ProcessInfo> {
         .collect::<Vec<_>>();
     let state = fields.first()?.chars().next()?;
     let parent_pid = fields.get(1)?.parse().ok()?;
-    let user_cpu_nanos = fields
-        .get(11)
-        .and_then(|value| value.parse().ok())
-        .and_then(cpu_ticks_to_nanos);
-    let system_cpu_nanos = fields
-        .get(12)
-        .and_then(|value| value.parse().ok())
-        .and_then(cpu_ticks_to_nanos);
+    let read_ticks = |index: usize| cpu_ticks_to_nanos(fields.get(index)?.parse().ok()?);
+    let user_cpu_nanos = read_ticks(11);
+    let system_cpu_nanos = read_ticks(12);
+    let reaped_cpu_nanos = read_ticks(13).zip(read_ticks(14));
+    let start_time = fields.get(19).and_then(|value| value.parse().ok());
     let comm = &stat[command_start..command_end];
     let command =
         read_command_line(pid).unwrap_or_else(|| format!("[{}]", sanitize_process_text(comm)));
@@ -184,10 +181,12 @@ fn read_process_info(pid: u32) -> Option<ProcessInfo> {
     Some(ProcessInfo {
         pid,
         parent_pid,
+        start_time,
         state,
         command,
         user_cpu_nanos,
         system_cpu_nanos,
+        reaped_cpu_nanos,
         resident_memory_kib: read_resident_memory_kib(pid),
         read_storage_bytes,
         write_storage_bytes,

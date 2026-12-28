@@ -415,9 +415,46 @@ fn format_network_endpoint(endpoint: &NetworkEndpoint) -> String {
 }
 
 fn is_remote_address(address: &str) -> bool {
-    match address.parse::<IpAddr>() {
-        Ok(IpAddr::V4(address)) => !address.is_loopback() && !address.is_unspecified(),
-        Ok(IpAddr::V6(address)) => !address.is_loopback() && !address.is_unspecified(),
+    // Canonical form turns IPv4-mapped IPv6 (::ffff:127.0.0.1) into plain IPv4.
+    match address
+        .parse::<IpAddr>()
+        .map(|address| address.to_canonical())
+    {
+        Ok(address) => !address.is_loopback() && !address.is_unspecified(),
         Err(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_ipv4_mapped_addresses_like_ipv4() {
+        for local in [
+            "127.0.0.1",
+            "::1",
+            "::",
+            "::ffff:127.0.0.1",
+            "::ffff:0.0.0.0",
+        ] {
+            assert!(!is_remote_address(local), "{local} should be local");
+        }
+        for remote in ["192.0.2.1", "2001:db8::1", "::ffff:192.0.2.1"] {
+            assert!(is_remote_address(remote), "{remote} should be remote");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn classifies_mapped_loopback_from_kernel_socket_table_as_local() {
+        let line = "0: 0000000000000000FFFF00000100007F:D2F0 \
+                    0000000000000000FFFF00000100007F:1F90 01 00000000:00000000 \
+                    00:00000000 00000000 0 0 4242 1";
+        let (inode, socket) =
+            parse_network_socket(line, SocketProtocol::Tcp6, true).expect("line should parse");
+        assert_eq!(inode, 4242);
+        assert_eq!(socket.key.remote.address, "::ffff:127.0.0.1");
+        assert!(!socket.key.is_remote());
     }
 }
