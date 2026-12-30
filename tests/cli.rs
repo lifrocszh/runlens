@@ -1043,7 +1043,7 @@ fn does_not_count_waited_children_twice() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn counts_cpu_of_surviving_descendants() {
     // The survivor is never waited for, so the root's kernel total excludes both

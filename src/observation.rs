@@ -543,9 +543,8 @@ impl ObservedProcess {
         if info.system_cpu_nanos.is_some() {
             self.info.system_cpu_nanos = info.system_cpu_nanos;
         }
-        if info.reaped_cpu_nanos.is_some() {
-            self.info.reaped_cpu_nanos = info.reaped_cpu_nanos;
-        }
+        // macOS starts these again from zero on `exec`.
+        self.info.reaped_cpu_nanos = self.info.reaped_cpu_nanos.max(info.reaped_cpu_nanos);
         if info.resident_memory_kib.is_some() {
             self.info.resident_memory_kib = info.resident_memory_kib;
         }

@@ -233,8 +233,10 @@ fn read_process_info(pid: u32) -> Option<ProcessInfo> {
         system_cpu_nanos: task
             .as_ref()
             .and_then(|task| mach_to_nanos(task.pti_total_system, timebase)),
-        // Not collected: CPU of children reaped by a surviving process is missed.
-        reaped_cpu_nanos: None,
+        reaped_cpu_nanos: usage.as_ref().and_then(|usage| {
+            mach_to_nanos(usage.ri_child_user_time, timebase)
+                .zip(mach_to_nanos(usage.ri_child_system_time, timebase))
+        }),
         resident_memory_kib: task.as_ref().map(|task| task.pti_resident_size / 1024),
         read_storage_bytes: usage.as_ref().map(|usage| usage.ri_diskio_bytesread),
         write_storage_bytes: usage.as_ref().map(|usage| usage.ri_diskio_byteswritten),
