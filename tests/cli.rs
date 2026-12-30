@@ -1602,3 +1602,10 @@ fn leaves_the_core_dump_to_the_wrapped_program() {
     assert_eq!(status.signal(), Some(libc::SIGABRT));
     assert!(!status.core_dumped(), "RunLens should not dump core itself");
 }
+
+#[cfg(unix)]
+#[test]
+fn forwards_user_signals() {
+    let count = signals_received_on_terminal(libc::SIGUSR1, SignalSource::Kill, false, false);
+    assert_eq!(count, 1);
+}

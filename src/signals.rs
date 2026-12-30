@@ -5,15 +5,22 @@ use std::os::raw::c_int;
 use std::process::exit;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicI32;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-const SIGNALS_TO_FORWARD: [c_int; 4] = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
+const SIGNALS_TO_FORWARD: [c_int; 6] = [
+    libc::SIGHUP,
+    libc::SIGINT,
+    libc::SIGQUIT,
+    libc::SIGTERM,
+    libc::SIGUSR1,
+    libc::SIGUSR2,
+];
 
 /// Added to a signal's bit position when the kernel's terminal driver sent it.
-const TERMINAL_SHIFT: c_int = 16;
+const TERMINAL_SHIFT: c_int = 32;
 
 /// One bit per pending signal and origin, so that no signal hides another.
-static PENDING_SIGNALS: AtomicU32 = AtomicU32::new(0);
+static PENDING_SIGNALS: AtomicU64 = AtomicU64::new(0);
 
 /// Handles the signals to forward, except those RunLens was started with ignored,
 /// as under `nohup`. The wrapped program then inherits them ignored as well.
@@ -46,7 +53,7 @@ extern "C" fn record_signal(
     } else {
         signal
     };
-    PENDING_SIGNALS.fetch_or(1 << position, Ordering::Relaxed);
+    PENDING_SIGNALS.fetch_or(1_u64 << position, Ordering::Relaxed);
 }
 
 #[cfg(target_os = "linux")]
@@ -108,8 +115,8 @@ pub(crate) fn forward_pending(child_pid: u32) {
     };
 
     for signal in SIGNALS_TO_FORWARD {
-        let mut sent_to_runlens = pending & (1 << signal) != 0;
-        let mut sent_by_terminal = pending & (1 << (signal + TERMINAL_SHIFT)) != 0;
+        let mut sent_to_runlens = pending & (1_u64 << signal) != 0;
+        let mut sent_by_terminal = pending & (1_u64 << (signal + TERMINAL_SHIFT)) != 0;
         if sent_to_runlens && typed_on_terminal(signal) {
             sent_to_runlens = false;
             sent_by_terminal = true;
