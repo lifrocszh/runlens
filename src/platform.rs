@@ -25,11 +25,24 @@ mod macos;
 pub(crate) use macos::{MacOsObservationBoundary, holds_terminal_master};
 
 #[cfg(target_os = "linux")]
-pub(crate) struct LinuxObservationBoundary;
+pub(crate) struct LinuxObservationBoundary {
+    /// Children RunLens already had, when a shell with background jobs `exec`s it.
+    earlier_children: HashSet<u32>,
+}
 
 #[cfg(target_os = "linux")]
 pub(crate) fn new_observation_boundary() -> LinuxObservationBoundary {
-    LinuxObservationBoundary
+    // Descendants whose parent exits become children of RunLens instead of PID 1.
+    // Without this, a daemon that starts between two samples is never found.
+    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
+    LinuxObservationBoundary {
+        earlier_children: current_processes()
+            .processes
+            .into_values()
+            .filter(|info| info.parent_pid == std::process::id())
+            .map(|info| info.pid)
+            .collect(),
+    }
 }
 #[cfg(target_os = "macos")]
 pub(crate) fn new_observation_boundary() -> MacOsObservationBoundary {
@@ -96,8 +109,16 @@ fn path_without_deleted_suffix(path: &Path) -> PathBuf {
 
 #[cfg(target_os = "linux")]
 impl ObservationBoundary for LinuxObservationBoundary {
-    fn process_snapshot(&self, _root_pid: u32, _known_pids: &[u32]) -> ProcessSnapshot {
-        current_processes()
+    fn process_snapshot(&self, root_pid: u32, _known_pids: &[u32]) -> ProcessSnapshot {
+        let mut snapshot = current_processes();
+        snapshot.adopted_pids = snapshot
+            .processes
+            .values()
+            .filter(|info| info.parent_pid == std::process::id() && info.pid != root_pid)
+            .map(|info| info.pid)
+            .filter(|pid| !self.earlier_children.contains(pid))
+            .collect();
+        snapshot
     }
 
     fn file_descriptors(&self, pid: u32) -> Option<FileDescriptorSnapshot> {
@@ -137,6 +158,7 @@ fn current_processes() -> ProcessSnapshot {
             processes: HashMap::new(),
             available: false,
             unreadable_pids: HashSet::new(),
+            adopted_pids: Vec::new(),
         };
     };
 
@@ -160,6 +182,7 @@ fn current_processes() -> ProcessSnapshot {
         processes,
         available: true,
         unreadable_pids,
+        adopted_pids: Vec::new(),
     }
 }
 

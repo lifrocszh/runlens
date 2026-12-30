@@ -18,6 +18,8 @@ pub(crate) struct ProcessObservation {
     descendants: BTreeMap<u32, ObservedProcess>,
     peak_resident_memory_kib: Option<u64>,
     kernel_usage: Option<ResourceUsage>,
+    /// Usage of orphans that RunLens reaped before the wrapped program exited.
+    orphan_usage: Vec<ResourceUsage>,
     /// Highest peak of any single process, if known to be the program's own.
     kernel_peak_memory_kib: Option<u64>,
     filesystem: FilesystemObservation,
@@ -40,6 +42,8 @@ pub(crate) struct ProcessSnapshot {
     pub(crate) processes: HashMap<u32, ProcessInfo>,
     pub(crate) available: bool,
     pub(crate) unreadable_pids: HashSet<u32>,
+    /// Descendants of the wrapped program that are now children of RunLens.
+    pub(crate) adopted_pids: Vec<u32>,
 }
 
 pub(crate) trait ObservationBoundary {
@@ -73,6 +77,8 @@ struct ObservedProcess {
     current_parent_pid: u32,
     /// Whether the latest snapshot still contained this process.
     present: bool,
+    /// Whether RunLens reaped this process itself, as an orphan.
+    reaped: bool,
 }
 
 #[derive(Clone)]
@@ -101,6 +107,7 @@ impl ProcessObservation {
             descendants: BTreeMap::new(),
             peak_resident_memory_kib: None,
             kernel_usage: None,
+            orphan_usage: Vec::new(),
             kernel_peak_memory_kib: None,
             filesystem: FilesystemObservation::new(working_directory),
             network: NetworkObservation::new(),
@@ -167,6 +174,13 @@ impl ProcessObservation {
                 current_tree.insert(*pid);
             }
         }
+        for pid in &snapshot.adopted_pids {
+            if let Some(info) = processes.get(pid).filter(|_| seen.insert(*pid)) {
+                self.descendants.insert(*pid, ObservedProcess::new(info, 1));
+                pending.push((*pid, 1));
+                current_tree.insert(*pid);
+            }
+        }
         pending.push((self.root_pid, 0));
         seen.insert(self.root_pid);
 
@@ -186,7 +200,10 @@ impl ProcessObservation {
                 current_tree.insert(*child_pid);
                 let depth = parent_depth + 1;
                 match self.descendants.get_mut(child_pid) {
-                    Some(descendant) => descendant.update(info),
+                    Some(descendant) => {
+                        descendant.update(info);
+                        descendant.reaped = false;
+                    }
                     None => {
                         self.descendants
                             .insert(*child_pid, ObservedProcess::new(info, depth));
@@ -213,9 +230,38 @@ impl ProcessObservation {
         self.limitations.network |= self.network.is_limited();
     }
 
+    /// Orphans that have exited and wait for RunLens to reap them.
+    pub(crate) fn exited_orphans(&self) -> Vec<u32> {
+        self.descendants
+            .iter()
+            .filter(|(_, descendant)| {
+                descendant.present
+                    && descendant.info.state == 'Z'
+                    && descendant.current_parent_pid == std::process::id()
+            })
+            .map(|(pid, _)| *pid)
+            .collect()
+    }
+
+    /// Adds the totals the kernel returned when RunLens reaped an orphan.
+    pub(crate) fn record_orphan_usage(&mut self, pid: u32, usage: ResourceUsage) {
+        if let Some(descendant) = self.descendants.get_mut(&pid) {
+            descendant.present = false;
+            descendant.reaped = true;
+        }
+        self.orphan_usage.push(usage);
+    }
+
     /// Adds the totals the kernel returned when the wrapped program was reaped.
     /// Call after the final `observe`.
-    pub(crate) fn record_kernel_usage(&mut self, usage: ResourceUsage, own_peak_memory_kib: u64) {
+    pub(crate) fn record_kernel_usage(
+        &mut self,
+        mut usage: ResourceUsage,
+        own_peak_memory_kib: u64,
+    ) {
+        for orphan in &self.orphan_usage {
+            usage.add(orphan);
+        }
         // A maximum within RunLens's own size may be RunLens's, inherited before `exec`.
         self.kernel_peak_memory_kib =
             Some(usage.max_resident_memory_kib).filter(|maximum| *maximum > own_peak_memory_kib);
@@ -492,14 +538,13 @@ impl ProcessObservation {
         }
     }
 
-    /// Whether the descendant exited under a parent in the observed tree, which
-    /// puts its usage in that parent's total.
+    /// Whether the descendant exited and was reaped by RunLens or by a parent in
+    /// the observed tree, which puts its usage in a kernel total.
     fn was_waited_for(&self, descendant: &ObservedProcess) -> bool {
-        !descendant.present
-            && (descendant.current_parent_pid == self.root_pid
-                || self
-                    .descendants
-                    .contains_key(&descendant.current_parent_pid))
+        let parent = descendant.current_parent_pid;
+        descendant.reaped
+            || (!descendant.present
+                && (parent == self.root_pid || self.descendants.contains_key(&parent)))
     }
 
     fn update_peak_memory(
@@ -530,6 +575,7 @@ impl ObservedProcess {
             depth,
             current_parent_pid: info.parent_pid,
             present: true,
+            reaped: false,
         }
     }
 
@@ -604,6 +650,7 @@ mod tests {
                     .collect(),
                 available: true,
                 unreadable_pids: HashSet::new(),
+                adopted_pids: Vec::new(),
             }
         }
 

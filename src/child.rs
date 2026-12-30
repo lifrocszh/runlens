@@ -7,7 +7,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::time::Duration;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct ResourceUsage {
     pub(crate) user_cpu_nanos: u64,
     pub(crate) system_cpu_nanos: u64,
@@ -18,6 +18,19 @@ pub(crate) struct ResourceUsage {
 }
 
 impl ResourceUsage {
+    /// Combines the usage of two processes that were reaped separately.
+    pub(crate) fn add(&mut self, other: &Self) {
+        self.user_cpu_nanos = self.user_cpu_nanos.saturating_add(other.user_cpu_nanos);
+        self.system_cpu_nanos = self.system_cpu_nanos.saturating_add(other.system_cpu_nanos);
+        self.max_resident_memory_kib = self
+            .max_resident_memory_kib
+            .max(other.max_resident_memory_kib);
+        if let (Some(own), Some(other)) = (&mut self.storage_bytes, other.storage_bytes) {
+            own.0 = own.0.saturating_add(other.0);
+            own.1 = own.1.saturating_add(other.1);
+        }
+    }
+
     fn from_rusage(usage: &libc::rusage) -> Self {
         let max_resident = u64::try_from(usage.ru_maxrss).unwrap_or(0);
         Self {

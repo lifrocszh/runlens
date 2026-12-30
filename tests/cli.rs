@@ -1609,3 +1609,44 @@ fn forwards_user_signals() {
     let count = signals_received_on_terminal(libc::SIGUSR1, SignalSource::Kill, false, false);
     assert_eq!(count, 1);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finds_survivors_that_were_never_seen_with_their_parent() {
+    // The first is left behind at once. The second is a daemon, whose parent exits
+    // before the sampler can link it to the wrapped command.
+    for script in [
+        "sleep 30 >/dev/null 2>&1 & printf '%s' $! > \"$1\"",
+        "(sleep 30 >/dev/null 2>&1 & printf '%s' $! > \"$1\"); sleep 0.3",
+    ] {
+        let sandbox = TestDirectory::new("leak");
+        let marker = sandbox.path.join("survivor.pid");
+        let _cleanup = SurvivorCleanup::new(marker.clone());
+        let output = runlens(&["/bin/sh", "-c", script, "leak", &marker.to_string_lossy()]);
+
+        let pid = fs::read_to_string(&marker).expect("survivor should write its PID");
+        let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+        assert!(report.contains("Surviving descendants: 1"), "{report}");
+        assert!(
+            report.contains(&format!("surviving descendant PID {pid} (sleep 30)")),
+            "{report}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn counts_cpu_of_orphans_that_exited() {
+    // Nobody in the wrapped command waits for the busy process.
+    let expected = kernel_cpu_millis(&["/bin/sh", "-c", BURN]);
+    let script = format!("({BURN} &); sleep 1");
+    let output = runlens(&["/bin/sh", "-c", &script]);
+
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    let reported = reported_cpu_millis(&report);
+    assert!(
+        reported * 3 >= expected * 2 && reported * 2 <= expected * 3,
+        "reported {reported} ms of about {expected} ms:\n{report}"
+    );
+    assert!(report.contains("Surviving descendants: 0"), "{report}");
+}

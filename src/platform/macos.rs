@@ -125,6 +125,8 @@ impl ObservationBoundary for MacOsObservationBoundary {
             processes,
             available: true,
             unreadable_pids,
+            // macOS gives every orphan to PID 1.
+            adopted_pids: Vec::new(),
         }
     }
 

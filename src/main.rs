@@ -61,6 +61,7 @@ fn main() {
             Ok(None) => {
                 signals::forward_pending(child_pid);
                 observation.observe(&boundary, true);
+                reap_orphans(&mut observation);
             }
             Err(error) => {
                 print_line!("runlens: failed to wait for {:?}: {error}", program);
@@ -70,6 +71,7 @@ fn main() {
     };
     let duration = started.elapsed();
     observation.observe(&boundary, false);
+    reap_orphans(&mut observation);
     observation.record_kernel_usage(usage, own_peak_memory_kib);
 
     let command = format_command(&args);
@@ -87,4 +89,13 @@ fn main() {
         signals::terminate_with(signal);
     }
     exit(status.code().unwrap_or(1));
+}
+
+/// Reaps descendants that RunLens adopted and that have exited since.
+fn reap_orphans(observation: &mut ProcessObservation) {
+    for pid in observation.exited_orphans() {
+        if let Ok(Some((_, usage))) = child::try_wait(pid) {
+            observation.record_orphan_usage(pid, usage);
+        }
+    }
 }

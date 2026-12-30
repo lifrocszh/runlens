@@ -71,6 +71,8 @@ The filesystem boundary defaults to RunLens's current working directory. Observa
 - CPU totals come from the kernel and include short-lived children; for surviving or orphaned descendants, the latest sampled counters are added;
 - peak resident memory is the larger of the highest sampled total and the highest peak of any single process, so a brief peak across several processes may be understated;
 - control characters in commands, process names, and paths are shown escaped (the command's own output is passed through unchanged);
+- on Linux, RunLens adopts processes whose parent exits, so that daemons and leaked processes are found; until RunLens exits, `getppid()` in such a process returns RunLens's PID instead of 1;
+- on macOS, a process whose parent exits before the next sample is missed;
 - macOS permissions may restrict process, file descriptor, or socket metadata;
 - filesystem paths are sampled from open descriptors and do not prove a completed operation;
 - byte totals are aggregate kernel-reported storage I/O, not path-specific, so reads served from the page cache count as zero;
