@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::observation::{ObservationBoundary, ProcessObservation};
+use crate::observation::ProcessObservation;
 
 pub(crate) struct ExecutionReport {
     command: String,
@@ -27,9 +27,8 @@ impl ExecutionReport {
         }
     }
 
-    pub(crate) fn render<B: ObservationBoundary>(mut self, boundary: &B) {
+    pub(crate) fn render(mut self) {
         self.observation.print_report(
-            boundary,
             &self.command,
             self.duration,
             self.exit_code,

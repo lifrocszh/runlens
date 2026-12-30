@@ -81,7 +81,7 @@ fn main() {
         termination_signal,
         observation,
     );
-    report.render(&boundary);
+    report.render();
 
     if let Some(signal) = termination_signal {
         signals::terminate_with(signal);

@@ -23,6 +23,8 @@ pub(crate) struct ProcessObservation {
     filesystem: FilesystemObservation,
     network: NetworkObservation,
     limitations: ObservationLimitations,
+    /// Whether the latest snapshot covered every known process.
+    snapshot_complete: bool,
 }
 
 #[derive(Default)]
@@ -103,6 +105,7 @@ impl ProcessObservation {
             filesystem: FilesystemObservation::new(working_directory),
             network: NetworkObservation::new(),
             limitations: ObservationLimitations::default(),
+            snapshot_complete: false,
         }
     }
 
@@ -140,6 +143,9 @@ impl ProcessObservation {
             }
         }
 
+        self.snapshot_complete =
+            snapshot_available && !known_process_unreadable && self.primary.is_some();
+
         let mut children = HashMap::<u32, Vec<u32>>::new();
         for info in processes.values() {
             children.entry(info.parent_pid).or_default().push(info.pid);
@@ -158,9 +164,7 @@ impl ProcessObservation {
                 // Its parent may have exited, which breaks the path from the root.
                 pending.push((*pid, descendant.depth));
                 seen.insert(*pid);
-                if root_available {
-                    current_tree.insert(*pid);
-                }
+                current_tree.insert(*pid);
             }
         }
         pending.push((self.root_pid, 0));
@@ -179,9 +183,7 @@ impl ProcessObservation {
                 let Some(info) = processes.get(child_pid) else {
                     continue;
                 };
-                if root_available {
-                    current_tree.insert(*child_pid);
-                }
+                current_tree.insert(*child_pid);
                 let depth = parent_depth + 1;
                 match self.descendants.get_mut(child_pid) {
                     Some(descendant) => descendant.update(info),
@@ -220,31 +222,17 @@ impl ProcessObservation {
         self.kernel_usage = Some(usage);
     }
 
-    pub(crate) fn print_report<B: ObservationBoundary>(
+    pub(crate) fn print_report(
         &mut self,
-        boundary: &B,
         command: &str,
         duration: Duration,
         exit_code: Option<i32>,
         termination_signal: Option<i32>,
     ) {
-        let known_pids = self.descendants.keys().copied().collect::<Vec<_>>();
-        let snapshot = boundary.process_snapshot(self.root_pid, &known_pids);
-        let known_process_unreadable = snapshot.unreadable_pids.contains(&self.root_pid)
-            || self
-                .descendants
-                .keys()
-                .any(|pid| snapshot.unreadable_pids.contains(pid));
-        let process_snapshot_available =
-            snapshot.available && !known_process_unreadable && self.primary.is_some();
-        let processes = snapshot.processes;
-        if !process_snapshot_available {
+        if !self.snapshot_complete {
             self.limitations.process = true;
             self.limitations.resources = true;
         }
-        self.network
-            .observe_pids(boundary, &processes, self.descendants.keys().copied());
-        self.limitations.network |= self.network.is_limited();
         let read_bytes = self.aggregate_storage_bytes(true);
         let write_bytes = self.aggregate_storage_bytes(false);
         self.limitations.filesystem |= read_bytes.is_none() || write_bytes.is_none();
@@ -265,26 +253,31 @@ impl ProcessObservation {
         self.print_resource_report();
 
         print_line!("Processes:");
-        self.print_process_report(&processes, process_snapshot_available);
+        self.print_process_report();
 
         print_line!("Filesystem:");
         self.filesystem.print_report(read_bytes, write_bytes);
 
         print_line!("Network:");
         self.network
-            .print_report(&processes, process_snapshot_available);
+            .print_report(self.snapshot_complete.then(|| self.survivors()).as_deref());
 
         self.print_observation_limitations();
-        self.print_findings(&processes, exit_code);
+        self.print_findings(exit_code);
     }
 
-    fn print_process_report(
-        &self,
-        processes: &HashMap<u32, ProcessInfo>,
-        process_snapshot_available: bool,
-    ) {
+    /// Descendants that were still running in the latest snapshot.
+    fn survivors(&self) -> Vec<&ProcessInfo> {
+        self.descendants
+            .values()
+            .filter(|descendant| descendant.present && descendant.info.is_alive())
+            .map(|descendant| &descendant.info)
+            .collect()
+    }
+
+    fn print_process_report(&self) {
         let descendant_label = pluralize(self.descendants.len(), "descendant", "descendants");
-        if process_snapshot_available {
+        if self.snapshot_complete {
             print_line!(
                 "  Process count: {} {descendant_label}",
                 self.descendants.len()
@@ -294,24 +287,16 @@ impl ProcessObservation {
         }
         print_line!("  Process tree:");
         if let Some(primary) = &self.primary {
-            primary.print(1);
+            primary.info.print(1);
         } else {
             print_line!("    - primary process unavailable");
         }
         for descendant in self.descendants.values() {
-            descendant.print(descendant.depth + 1);
+            descendant.info.print(descendant.depth + 1);
         }
 
-        if process_snapshot_available {
-            let survivors = self
-                .descendants
-                .values()
-                .filter(|descendant| {
-                    processes
-                        .get(&descendant.info.pid)
-                        .is_some_and(ProcessInfo::is_alive)
-                })
-                .collect::<Vec<_>>();
+        if self.snapshot_complete {
+            let survivors = self.survivors();
             print_line!("  Surviving descendants: {}", survivors.len());
             for survivor in survivors {
                 survivor.print(2);
@@ -378,23 +363,14 @@ impl ProcessObservation {
         }
     }
 
-    fn print_findings(&self, processes: &HashMap<u32, ProcessInfo>, exit_code: Option<i32>) {
+    fn print_findings(&self, exit_code: Option<i32>) {
         let mut findings = Vec::new();
 
-        let survivors = self
-            .descendants
-            .values()
-            .filter(|descendant| {
-                processes
-                    .get(&descendant.info.pid)
-                    .is_some_and(ProcessInfo::is_alive)
-            })
-            .collect::<Vec<_>>();
-        for survivor in survivors {
+        for survivor in self.survivors() {
             findings.push(format!(
                 "surviving descendant PID {} ({}) remains alive; inspect or stop it after confirming it is not needed",
-                survivor.info.pid,
-                sanitize_process_text(&survivor.info.command),
+                survivor.pid,
+                sanitize_process_text(&survivor.command),
             ));
         }
 
@@ -587,20 +563,98 @@ impl ObservedProcess {
             self.info.write_storage_bytes = info.write_storage_bytes;
         }
     }
+}
 
+impl ProcessInfo {
     fn print(&self, depth: usize) {
         let indent = "  ".repeat(depth);
         print_line!(
             "{indent}- PID {} (parent PID {}): {}",
-            self.info.pid,
-            self.info.parent_pid,
-            self.info.command
+            self.pid,
+            self.parent_pid,
+            self.command
         );
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        !matches!(self.state, 'Z' | 'X')
     }
 }
 
-impl ProcessInfo {
-    pub(crate) fn is_alive(&self) -> bool {
-        !matches!(self.state, 'Z' | 'X')
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    const ROOT: u32 = 100;
+
+    /// Returns the given snapshots one after another.
+    struct Snapshots(RefCell<Vec<Vec<ProcessInfo>>>);
+
+    impl ObservationBoundary for Snapshots {
+        fn process_snapshot(&self, _root_pid: u32, _known_pids: &[u32]) -> ProcessSnapshot {
+            ProcessSnapshot {
+                processes: self
+                    .0
+                    .borrow_mut()
+                    .remove(0)
+                    .into_iter()
+                    .map(|info| (info.pid, info))
+                    .collect(),
+                available: true,
+                unreadable_pids: HashSet::new(),
+            }
+        }
+
+        fn file_descriptors(&self, _pid: u32) -> Option<FileDescriptorSnapshot> {
+            None
+        }
+
+        fn network_snapshot(&self, _pid: u32) -> Option<NetworkSnapshot> {
+            None
+        }
+    }
+
+    fn process(pid: u32, parent_pid: u32, start_time: u64) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            parent_pid,
+            start_time: Some(start_time),
+            state: 'S',
+            command: format!("process {pid}"),
+            user_cpu_nanos: Some(0),
+            system_cpu_nanos: Some(0),
+            reaped_cpu_nanos: Some((0, 0)),
+            resident_memory_kib: Some(1),
+            read_storage_bytes: Some(0),
+            write_storage_bytes: Some(0),
+        }
+    }
+
+    /// Observes the snapshots; the wrapped program has exited in the last one.
+    fn observe(snapshots: Vec<Vec<ProcessInfo>>) -> ProcessObservation {
+        let count = snapshots.len();
+        let boundary = Snapshots(RefCell::new(snapshots));
+        let mut observation = ProcessObservation::new(ROOT, None);
+        for index in 1..=count {
+            observation.observe(&boundary, index < count);
+        }
+        observation
+    }
+
+    #[test]
+    fn unrelated_process_with_a_reused_pid_is_not_a_survivor() {
+        let observation = observe(vec![
+            vec![process(ROOT, 1, 10), process(101, ROOT, 11)],
+            vec![process(101, 1, 99)],
+        ]);
+        assert!(observation.survivors().is_empty());
+
+        let observation = observe(vec![
+            vec![process(ROOT, 1, 10), process(101, ROOT, 11)],
+            vec![process(101, 1, 11)],
+        ]);
+        assert_eq!(observation.survivors().len(), 1);
     }
 }

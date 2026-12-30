@@ -84,23 +84,12 @@ impl NetworkObservation {
         processes: &HashMap<u32, ProcessInfo>,
         current_tree: &HashSet<u32>,
     ) {
-        self.observe_pids(boundary, processes, current_tree.iter().copied());
-    }
-
-    pub(crate) fn observe_pids<B: ObservationBoundary, I>(
-        &mut self,
-        boundary: &B,
-        processes: &HashMap<u32, ProcessInfo>,
-        pids: I,
-    ) where
-        I: IntoIterator<Item = u32>,
-    {
-        for pid in pids {
-            let Some(info) = processes.get(&pid) else {
+        for pid in current_tree {
+            let Some(info) = processes.get(pid) else {
                 continue;
             };
             if info.is_alive() {
-                self.observe_process(boundary, pid, info);
+                self.observe_process(boundary, *pid, info);
             }
         }
     }
@@ -135,11 +124,8 @@ impl NetworkObservation {
         }
     }
 
-    pub(crate) fn print_report(
-        &self,
-        processes: &HashMap<u32, ProcessInfo>,
-        process_snapshot_available: bool,
-    ) {
+    /// `survivors` is `None` when RunLens could not tell which processes survived.
+    pub(crate) fn print_report(&self, survivors: Option<&[&ProcessInfo]>) {
         if !self.backend_available {
             print_line!("  Network connections: unavailable");
             print_line!(
@@ -178,12 +164,12 @@ impl NetworkObservation {
                     .processes
                     .iter()
                     .map(|(pid, command)| {
-                        let status = if !process_snapshot_available {
-                            " (survivor status unavailable)"
-                        } else if processes.get(pid).is_some_and(ProcessInfo::is_alive) {
-                            " (surviving)"
-                        } else {
-                            ""
+                        let status = match survivors {
+                            None => " (survivor status unavailable)",
+                            Some(survivors) if survivors.iter().any(|info| info.pid == *pid) => {
+                                " (surviving)"
+                            }
+                            Some(_) => "",
                         };
                         format!("PID {pid}{status}: {}", sanitize_process_text(command))
                     })
