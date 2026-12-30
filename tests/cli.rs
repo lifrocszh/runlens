@@ -1427,3 +1427,37 @@ fn counts_storage_writes_of_children_exactly_once() {
         "reported {reported} of {expected} bytes:\n{report}"
     );
 }
+
+/// Runs RunLens with the given signals ignored on entry, as `nohup` does.
+#[cfg(unix)]
+fn runlens_ignoring(signals: &'static [c_int], args: &[&str]) -> Output {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_runlens"));
+    command.args(args);
+    unsafe {
+        command.pre_exec(move || {
+            for signal in signals {
+                libc::signal(*signal, libc::SIG_IGN);
+            }
+            Ok(())
+        });
+    }
+    command.output().expect("runlens should start")
+}
+
+#[cfg(unix)]
+#[test]
+fn keeps_ignored_signals_ignored_in_the_wrapped_program() {
+    // A shell cannot reset signals ignored on entry, so it survives all three.
+    let output = runlens_ignoring(
+        &[libc::SIGHUP, libc::SIGINT, libc::SIGQUIT],
+        &[
+            "/bin/sh",
+            "-c",
+            "kill -HUP $$; kill -INT $$; kill -QUIT $$; printf survived",
+        ],
+    );
+    assert_eq!(output.stdout, b"survived");
+    assert_eq!(output.status.code(), Some(0));
+}
