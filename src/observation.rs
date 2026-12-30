@@ -144,8 +144,25 @@ impl ProcessObservation {
             children.entry(info.parent_pid).or_default().push(info.pid);
         }
 
-        let mut pending = vec![(self.root_pid, 0)];
+        let mut pending = Vec::new();
         let mut seen = HashSet::new();
+        for (pid, descendant) in &mut self.descendants {
+            let current = processes
+                .get(pid)
+                .filter(|info| info.start_time == descendant.info.start_time);
+            descendant.present = current.is_some() || snapshot.unreadable_pids.contains(pid);
+            if let Some(info) = current {
+                descendant.update(info);
+                descendant.current_parent_pid = info.parent_pid;
+                // Its parent may have exited, which breaks the path from the root.
+                pending.push((*pid, descendant.depth));
+                seen.insert(*pid);
+                if root_available {
+                    current_tree.insert(*pid);
+                }
+            }
+        }
+        pending.push((self.root_pid, 0));
         seen.insert(self.root_pid);
 
         while let Some((parent_pid, parent_depth)) = pending.pop() {
@@ -173,18 +190,6 @@ impl ProcessObservation {
                     }
                 }
                 pending.push((*child_pid, depth));
-            }
-        }
-
-        for (pid, descendant) in &mut self.descendants {
-            let current = processes
-                .get(pid)
-                .filter(|info| info.start_time == descendant.info.start_time);
-            descendant.present = current.is_some() || snapshot.unreadable_pids.contains(pid);
-            if let Some(info) = current {
-                // The walk above misses processes whose parent has exited.
-                descendant.update(info);
-                descendant.current_parent_pid = info.parent_pid;
             }
         }
 

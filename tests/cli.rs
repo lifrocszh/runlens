@@ -1353,3 +1353,40 @@ fn treats_ipv4_mapped_loopback_as_local() {
     assert!(report.contains("Local connections: 1"), "{report}");
     assert!(report.contains("Remote connections: 0"), "{report}");
 }
+
+#[cfg(unix)]
+#[test]
+fn keeps_observing_descendants_whose_parent_exited() {
+    // The inner shell lives long enough to be sampled, then exits, so another
+    // process adopts its worker before that opens the file and the connection.
+    let sandbox = TestDirectory::new("orphan");
+    let listener = LoopbackListener::new();
+    let fixture = std::env::current_exe().expect("test executable should be available");
+    let script = "/bin/sh -c '(sleep 0.6; exec 3> \"$1\"; \"$2\" --exact network_fixture) \
+                  >/dev/null 2>&1 & sleep 0.3' orphan \"$1\" \"$2\"; sleep 1.8";
+    let file = sandbox.path.join("orphan-output.txt");
+    let output = runlens_with_env(
+        &[
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            script.to_owned(),
+            "orphan".to_owned(),
+            file.to_string_lossy().into_owned(),
+            fixture.to_string_lossy().into_owned(),
+        ],
+        &[
+            ("RUNLENS_NETWORK_FIXTURE_ADDR", listener.address.as_str()),
+            ("RUNLENS_NETWORK_FIXTURE_HOLD_MILLIS", "500"),
+        ],
+    );
+
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    let filesystem = report
+        .split("Filesystem:")
+        .nth(1)
+        .and_then(|section| section.split("Network:").next())
+        .expect("filesystem section should exist");
+    assert!(filesystem.contains("orphan-output.txt"), "{report}");
+    assert!(report.contains("Local connections: 1"), "{report}");
+}
