@@ -1578,3 +1578,27 @@ fn does_not_round_the_duration_up_to_the_next_sample() {
         .expect("there should be runs");
     assert!((20..45).contains(&shortest), "shortest was {shortest} ms");
 }
+
+#[cfg(unix)]
+#[test]
+fn leaves_the_core_dump_to_the_wrapped_program() {
+    use std::os::unix::process::CommandExt;
+
+    let sandbox = TestDirectory::new("core");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_runlens"));
+    command
+        .current_dir(&sandbox.path)
+        .args(["/bin/sh", "-c", "kill -ABRT $$"]);
+    unsafe {
+        command.pre_exec(|| {
+            let mut limit = std::mem::zeroed::<libc::rlimit>();
+            libc::getrlimit(libc::RLIMIT_CORE, &mut limit);
+            limit.rlim_cur = limit.rlim_max;
+            libc::setrlimit(libc::RLIMIT_CORE, &limit);
+            Ok(())
+        });
+    }
+    let status = command.output().expect("runlens should start").status;
+    assert_eq!(status.signal(), Some(libc::SIGABRT));
+    assert!(!status.core_dumped(), "RunLens should not dump core itself");
+}

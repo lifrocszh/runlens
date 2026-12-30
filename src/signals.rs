@@ -133,9 +133,18 @@ fn terminal_reaches_child(signal: c_int, child_pid: libc::pid_t) -> bool {
     same_group && !(signal == libc::SIGHUP && session_leader)
 }
 
+/// Ends RunLens with the signal that ended the wrapped program.
 pub(crate) fn terminate_with(signal: c_int) -> ! {
     let _ = std::io::stderr().flush();
     unsafe {
+        // A second core dump would replace the program's own.
+        let no_core = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        libc::setrlimit(libc::RLIMIT_CORE, &no_core);
+        #[cfg(target_os = "linux")]
+        libc::prctl(libc::PR_SET_DUMPABLE, 0); // Handlers behind a pipe ignore the limit.
         libc::signal(signal, libc::SIG_DFL);
         libc::kill(libc::getpid(), signal);
     }
