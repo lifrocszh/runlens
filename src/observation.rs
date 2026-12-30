@@ -5,8 +5,8 @@ use std::time::Duration;
 use crate::child::ResourceUsage;
 use crate::filesystem::FilesystemObservation;
 use crate::formatting::{
-    MAX_DETAIL_ITEMS, format_duration, format_examples, format_path_examples, pluralize,
-    sanitize_process_text, signal_name,
+    MAX_DETAIL_ITEMS, format_duration, format_examples, format_path_examples, format_signal,
+    pluralize, sanitize_process_text,
 };
 use crate::network::{NetworkObservation, SocketRecord};
 
@@ -257,8 +257,8 @@ impl ProcessObservation {
         match (exit_code, termination_signal) {
             (Some(code), _) => print_line!("  Exit status: {code}"),
             (None, Some(signal)) => print_line!(
-                "  Exit status: terminated by signal {} ({signal})",
-                signal_name(signal)
+                "  Exit status: terminated by signal {}",
+                format_signal(signal)
             ),
             (None, None) => print_line!("  Exit status: terminated by signal"),
         }

@@ -129,14 +129,30 @@ fn escape_control_characters(text: &str) -> String {
     escaped
 }
 
-pub(crate) fn signal_name(signal: i32) -> &'static str {
-    match signal {
-        1 => "SIGHUP",
-        2 => "SIGINT",
-        3 => "SIGQUIT",
-        15 => "SIGTERM",
-        _ => "signal",
-    }
+/// The signal's name and number. Numbers differ between Linux and macOS.
+pub(crate) fn format_signal(signal: i32) -> String {
+    let name = match signal {
+        libc::SIGHUP => "SIGHUP",
+        libc::SIGINT => "SIGINT",
+        libc::SIGQUIT => "SIGQUIT",
+        libc::SIGILL => "SIGILL",
+        libc::SIGTRAP => "SIGTRAP",
+        libc::SIGABRT => "SIGABRT",
+        libc::SIGBUS => "SIGBUS",
+        libc::SIGFPE => "SIGFPE",
+        libc::SIGKILL => "SIGKILL",
+        libc::SIGUSR1 => "SIGUSR1",
+        libc::SIGSEGV => "SIGSEGV",
+        libc::SIGUSR2 => "SIGUSR2",
+        libc::SIGPIPE => "SIGPIPE",
+        libc::SIGALRM => "SIGALRM",
+        libc::SIGTERM => "SIGTERM",
+        libc::SIGXCPU => "SIGXCPU",
+        libc::SIGXFSZ => "SIGXFSZ",
+        libc::SIGSYS => "SIGSYS",
+        _ => return signal.to_string(),
+    };
+    format!("{name} ({signal})")
 }
 
 /// Cleans text from the wrapped program for a one-line report entry: line breaks
@@ -162,6 +178,12 @@ mod tests {
             assert!(!output.chars().any(char::is_control), "{output:?}");
         }
         assert_eq!(sanitize_process_text("a\nb\x1b[31m é"), r"a b\x1b[31m é");
+    }
+
+    #[test]
+    fn names_signals() {
+        assert_eq!(format_signal(libc::SIGKILL), "SIGKILL (9)");
+        assert_eq!(format_signal(64), "64");
     }
 
     #[test]
