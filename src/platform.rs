@@ -3,6 +3,8 @@ use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(target_os = "linux")]
+use std::io;
+#[cfg(target_os = "linux")]
 use std::os::raw::{c_int, c_long};
 #[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
@@ -46,21 +48,42 @@ unsafe extern "C" {
 const SC_CLK_TCK: c_int = 2;
 
 #[cfg(target_os = "linux")]
-fn read_fd_access(fd_path: &Path) -> Option<(bool, bool)> {
-    let fd = fd_path.file_name()?.to_str()?;
-    let process_directory = fd_path.parent()?.parent()?;
-    let fdinfo = fs::read_to_string(process_directory.join("fdinfo").join(fd)).ok()?;
-    let flags = fdinfo.lines().find_map(|line| {
-        let value = line.strip_prefix("flags:")?.trim();
-        u32::from_str_radix(value, 8).ok()
-    })?;
+fn read_fd_access(fd_path: &Path) -> io::Result<(bool, bool)> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let fd = fd_path.file_name().ok_or_else(invalid)?;
+    let process_directory = fd_path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(invalid)?;
+    let fdinfo = fs::read_to_string(process_directory.join("fdinfo").join(fd))?;
+    let flags = fdinfo
+        .lines()
+        .find_map(|line| u32::from_str_radix(line.strip_prefix("flags:")?.trim(), 8).ok())
+        .ok_or_else(invalid)?;
 
     match flags & 0o3 {
-        0 => Some((true, false)),
-        1 => Some((false, true)),
-        2 => Some((true, true)),
-        _ => None,
+        0 => Ok((true, false)),
+        1 => Ok((false, true)),
+        2 => Ok((true, true)),
+        _ => Err(invalid()),
     }
+}
+
+/// Reads one `/proc/PID/fd` entry, or `None` if it is not a file or directory.
+#[cfg(target_os = "linux")]
+fn read_file_descriptor(fd_path: &Path) -> io::Result<Option<FileDescriptor>> {
+    let target = fs::read_link(fd_path)?;
+    let metadata = fs::metadata(fd_path)?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Ok(None);
+    }
+    let (read, write) = read_fd_access(fd_path)?;
+    Ok(Some(FileDescriptor {
+        path: path_without_deleted_suffix(&target),
+        directory: metadata.is_dir(),
+        read,
+        write,
+    }))
 }
 
 #[cfg(target_os = "linux")]
@@ -78,41 +101,22 @@ impl ObservationBoundary for LinuxObservationBoundary {
     }
 
     fn file_descriptors(&self, pid: u32) -> Option<FileDescriptorSnapshot> {
-        let entries = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
-        let mut descriptors = Vec::new();
-        let mut limited = false;
+        let mut snapshot = FileDescriptorSnapshot {
+            descriptors: Vec::new(),
+            limited: false,
+        };
+        let entries = match fs::read_dir(format!("/proc/{pid}/fd")) {
+            Ok(entries) => entries,
+            Err(error) => return process_exited(&error).then_some(snapshot),
+        };
         for entry in entries {
-            let Ok(entry) = entry else {
-                limited = true;
-                continue;
-            };
-            let fd_path = entry.path();
-            let Ok(target) = fs::read_link(&fd_path) else {
-                limited = true;
-                continue;
-            };
-            let Ok(metadata) = fs::metadata(&fd_path) else {
-                limited = true;
-                continue;
-            };
-            if !metadata.file_type().is_file() && !metadata.file_type().is_dir() {
-                continue;
+            match entry.and_then(|entry| read_file_descriptor(&entry.path())) {
+                Ok(Some(descriptor)) => snapshot.descriptors.push(descriptor),
+                Ok(None) => {}
+                Err(error) => snapshot.limited |= !process_exited(&error),
             }
-            let Some((read, write)) = read_fd_access(&fd_path) else {
-                limited = true;
-                continue;
-            };
-            descriptors.push(FileDescriptor {
-                path: path_without_deleted_suffix(&target),
-                directory: metadata.file_type().is_dir(),
-                read,
-                write,
-            });
         }
-        Some(FileDescriptorSnapshot {
-            descriptors,
-            limited,
-        })
+        Some(snapshot)
     }
 
     fn network_snapshot(&self, pid: u32) -> Option<NetworkSnapshot> {
@@ -146,9 +150,10 @@ fn current_processes() -> ProcessSnapshot {
             Some(info) => {
                 processes.insert(pid, info);
             }
-            None => {
+            None if fs::exists(format!("/proc/{pid}/stat")).unwrap_or(true) => {
                 unreadable_pids.insert(pid);
             }
+            None => {} // Exited since the directory was listed.
         }
     }
     ProcessSnapshot {
@@ -232,7 +237,7 @@ fn read_resident_memory_kib(pid: u32) -> Option<u64> {
 /// Whether reading a `/proc` entry failed because the process, or the descriptor,
 /// is gone. That is normal activity, not a restriction on what RunLens can see.
 #[cfg(target_os = "linux")]
-pub(crate) fn process_exited(error: &std::io::Error) -> bool {
+pub(crate) fn process_exited(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
 }
 

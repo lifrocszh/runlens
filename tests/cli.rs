@@ -492,6 +492,10 @@ fn forwards_signal_and_preserves_signal_termination() {
 #[cfg(target_os = "linux")]
 #[test]
 fn reports_partial_observation_without_false_zeroes() {
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root can read restricted processes");
+        return;
+    }
     let sandbox = TestDirectory::new("partial-observation");
     let marker = sandbox.path.join("ready");
     let fixture = std::env::current_exe()
@@ -512,9 +516,16 @@ fn reports_partial_observation_without_false_zeroes() {
 
     assert!(output.status.success());
     let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
-    assert!(report.contains("Observation limitations:"), "{report}");
     assert!(
-        report.contains("unavailable") || report.contains("incomplete"),
+        Path::new(&marker).exists(),
+        "the restricted fixture should have run"
+    );
+    assert!(
+        report.contains("  - filesystem descriptors or I/O counters were unavailable"),
+        "{report}"
+    );
+    assert!(
+        report.contains("  - network metadata was unavailable or restricted"),
         "{report}"
     );
     // The kernel's totals do not depend on what could be read from /proc.
@@ -1530,4 +1541,25 @@ fn sums_memory_of_concurrent_processes_despite_exiting_ones() {
         .expect("peak memory should be available");
     assert!(peak >= 96 * 1024, "peak was {peak} KiB:\n{report}");
     assert!(!report.contains("CPU or memory counters"), "{report}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reports_no_limitations_for_ordinary_activity() {
+    // Files keep closing and processes keep exiting while RunLens reads them,
+    // inside the wrapped command and, thanks to the other tests, outside it.
+    let sandbox = TestDirectory::new("ordinary");
+    let output = runlens_in(
+        &sandbox.path,
+        &[
+            "/bin/sh",
+            "-c",
+            "i=0; while [ $i -lt 400 ]; do \
+             (exec 3> a 4> b 5> c) ; : > d; : > e; : > f; /bin/true; i=$((i + 1)); done",
+        ],
+    );
+
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    assert!(report.contains("Observation limitations: none"), "{report}");
 }

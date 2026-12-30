@@ -9,6 +9,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::formatting::{MAX_DETAIL_ITEMS, sanitize_process_text};
 use crate::observation::{ObservationBoundary, ProcessInfo};
+#[cfg(target_os = "linux")]
+use crate::platform::process_exited;
 
 pub(crate) struct NetworkObservation {
     connections: BTreeMap<NetworkConnectionKey, NetworkConnection>,
@@ -265,17 +267,19 @@ impl SocketRecord {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn read_socket_inodes(pid: u32) -> Option<(HashSet<u64>, bool)> {
-    let entries = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    let entries = match fs::read_dir(format!("/proc/{pid}/fd")) {
+        Ok(entries) => entries,
+        Err(error) => return process_exited(&error).then(|| (HashSet::new(), false)),
+    };
     let mut inodes = HashSet::new();
     let mut limited = false;
     for entry in entries {
-        let Ok(entry) = entry else {
-            limited = true;
-            continue;
-        };
-        let Ok(target) = fs::read_link(entry.path()) else {
-            limited = true;
-            continue;
+        let target = match entry.and_then(|entry| fs::read_link(entry.path())) {
+            Ok(target) => target,
+            Err(error) => {
+                limited |= !process_exited(&error);
+                continue;
+            }
         };
         let Some(inode) = target
             .to_str()
@@ -304,9 +308,15 @@ pub(crate) fn read_network_sockets(pid: u32) -> Option<(HashMap<u64, SocketRecor
 
     for protocol in protocols {
         let (table, ipv6) = protocol.table();
-        let Ok(contents) = fs::read_to_string(format!("/proc/{pid}/net/{table}")) else {
-            limited = true;
-            continue;
+        let contents = match fs::read_to_string(format!("/proc/{pid}/net/{table}")) {
+            Ok(contents) => contents,
+            Err(error) => {
+                // The IPv6 tables do not exist where IPv6 is disabled.
+                let missing = process_exited(&error);
+                read_any |= missing;
+                limited |= !missing;
+                continue;
+            }
         };
         read_any = true;
         for line in contents.lines().skip(1) {
