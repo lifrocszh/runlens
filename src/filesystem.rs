@@ -80,7 +80,7 @@ impl FilesystemObservation {
     pub(crate) fn print_report(&self, read_bytes: Option<u64>, write_bytes: Option<u64>) {
         let counters_missing = read_bytes.is_none() || write_bytes.is_none();
         if !self.observed {
-            eprintln!("  Filesystem activity: unavailable");
+            print_line!("  Filesystem activity: unavailable");
             self.print_limits(counters_missing);
             return;
         }
@@ -90,26 +90,26 @@ impl FilesystemObservation {
             || read_bytes.is_some_and(|bytes| bytes > 0)
             || write_bytes.is_some_and(|bytes| bytes > 0);
         if !has_activity {
-            eprintln!("  Filesystem activity: none observed");
+            print_line!("  Filesystem activity: none observed");
             self.print_limits(counters_missing);
             return;
         }
 
-        eprintln!("  Filesystem activity:");
+        print_line!("  Filesystem activity:");
         match read_bytes {
-            Some(bytes) => eprintln!("    Read bytes: {bytes} bytes"),
-            None => eprintln!("    Read bytes: unavailable"),
+            Some(bytes) => print_line!("    Read bytes: {bytes} bytes"),
+            None => print_line!("    Read bytes: unavailable"),
         }
         match write_bytes {
-            Some(bytes) => eprintln!("    Write bytes: {bytes} bytes"),
-            None => eprintln!("    Write bytes: unavailable"),
+            Some(bytes) => print_line!("    Write bytes: {bytes} bytes"),
+            None => print_line!("    Write bytes: unavailable"),
         }
 
         if self.working_directory.is_some() {
             self.print_area("Inside working directory", PathArea::Inside);
             self.print_area("Outside working directory", PathArea::Outside);
         } else {
-            eprintln!("    Working directory boundary: unavailable");
+            print_line!("    Working directory boundary: unavailable");
             self.print_area("Unclassified paths", PathArea::Unknown);
         }
 
@@ -131,7 +131,7 @@ impl FilesystemObservation {
             "byte totals are kernel-reported storage I/O bytes, may exclude cached activity, and are not path-specific totals"
                 .to_owned(),
         );
-        eprintln!("  Filesystem observation limits: {}.", limits.join("; "));
+        print_line!("  Filesystem observation limits: {}.", limits.join("; "));
     }
 
     pub(crate) fn scanned_path_count(&self) -> usize {
@@ -199,17 +199,17 @@ impl FilesystemObservation {
             return;
         }
 
-        eprintln!("  {title}:");
-        eprintln!("    Read-capable files: {}", read_paths.len());
-        eprintln!("    Read-capable directories: {}", read_directories.len());
+        print_line!("  {title}:");
+        print_line!("    Read-capable files: {}", read_paths.len());
+        print_line!("    Read-capable directories: {}", read_directories.len());
         if !read_paths.is_empty() {
             print_path_samples("    Read paths", &read_paths);
         }
         if !read_directories.is_empty() {
             print_path_samples("    Read directories", &read_directories);
         }
-        eprintln!("    Write-capable files: {}", write_paths.len());
-        eprintln!("    Write-capable directories: {}", write_directories.len());
+        print_line!("    Write-capable files: {}", write_paths.len());
+        print_line!("    Write-capable directories: {}", write_directories.len());
         if !write_paths.is_empty() {
             print_path_samples("    Write paths", &write_paths);
         }

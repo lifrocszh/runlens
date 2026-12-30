@@ -1469,3 +1469,16 @@ fn reports_exit_status_when_started_with_sigchld_ignored() {
     assert_eq!(output.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&output.stderr).contains("Exit status: 3"));
 }
+
+#[cfg(unix)]
+#[test]
+fn preserves_exit_status_when_the_report_cannot_be_written() {
+    let (reader, writer) = std::io::pipe().expect("pipe should open");
+    drop(reader);
+    let status = Command::new(env!("CARGO_BIN_EXE_runlens"))
+        .args(["/bin/sh", "-c", "exit 3"])
+        .stderr(writer)
+        .status()
+        .expect("runlens should start");
+    assert_eq!(status.code(), Some(3));
+}

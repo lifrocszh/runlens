@@ -250,27 +250,27 @@ impl ProcessObservation {
         self.limitations.filesystem |= read_bytes.is_none() || write_bytes.is_none();
         self.limitations.working_directory |= !self.filesystem.has_working_directory();
 
-        eprintln!("\nRunLens report");
-        eprintln!("Command: {command}");
-        eprintln!("Duration and resources:");
-        eprintln!("  Duration: {}", format_duration(duration));
+        print_line!("\nRunLens report");
+        print_line!("Command: {command}");
+        print_line!("Duration and resources:");
+        print_line!("  Duration: {}", format_duration(duration));
         match (exit_code, termination_signal) {
-            (Some(code), _) => eprintln!("  Exit status: {code}"),
-            (None, Some(signal)) => eprintln!(
+            (Some(code), _) => print_line!("  Exit status: {code}"),
+            (None, Some(signal)) => print_line!(
                 "  Exit status: terminated by signal {} ({signal})",
                 signal_name(signal)
             ),
-            (None, None) => eprintln!("  Exit status: terminated by signal"),
+            (None, None) => print_line!("  Exit status: terminated by signal"),
         }
         self.print_resource_report();
 
-        eprintln!("Processes:");
+        print_line!("Processes:");
         self.print_process_report(&processes, process_snapshot_available);
 
-        eprintln!("Filesystem:");
+        print_line!("Filesystem:");
         self.filesystem.print_report(read_bytes, write_bytes);
 
-        eprintln!("Network:");
+        print_line!("Network:");
         self.network
             .print_report(&processes, process_snapshot_available);
 
@@ -285,18 +285,18 @@ impl ProcessObservation {
     ) {
         let descendant_label = pluralize(self.descendants.len(), "descendant", "descendants");
         if process_snapshot_available {
-            eprintln!(
+            print_line!(
                 "  Process count: {} {descendant_label}",
                 self.descendants.len()
             );
         } else {
-            eprintln!("  Process count: unavailable");
+            print_line!("  Process count: unavailable");
         }
-        eprintln!("  Process tree:");
+        print_line!("  Process tree:");
         if let Some(primary) = &self.primary {
             primary.print(1);
         } else {
-            eprintln!("    - primary process unavailable");
+            print_line!("    - primary process unavailable");
         }
         for descendant in self.descendants.values() {
             descendant.print(descendant.depth + 1);
@@ -312,32 +312,32 @@ impl ProcessObservation {
                         .is_some_and(ProcessInfo::is_alive)
                 })
                 .collect::<Vec<_>>();
-            eprintln!("  Surviving descendants: {}", survivors.len());
+            print_line!("  Surviving descendants: {}", survivors.len());
             for survivor in survivors {
                 survivor.print(2);
             }
         } else {
-            eprintln!("  Surviving descendants: unavailable");
+            print_line!("  Surviving descendants: unavailable");
         }
     }
 
     fn print_resource_report(&self) {
-        eprintln!("  Resource usage:");
+        print_line!("  Resource usage:");
         match self.aggregate_cpu_millis(true) {
-            Some(milliseconds) => eprintln!("    Aggregate user CPU: {milliseconds} ms"),
-            None => eprintln!("    Aggregate user CPU: unavailable"),
+            Some(milliseconds) => print_line!("    Aggregate user CPU: {milliseconds} ms"),
+            None => print_line!("    Aggregate user CPU: unavailable"),
         }
         match self.aggregate_cpu_millis(false) {
-            Some(milliseconds) => eprintln!("    Aggregate system CPU: {milliseconds} ms"),
-            None => eprintln!("    Aggregate system CPU: unavailable"),
+            Some(milliseconds) => print_line!("    Aggregate system CPU: {milliseconds} ms"),
+            None => print_line!("    Aggregate system CPU: unavailable"),
         }
         // The kernel's peak holds even when a process could not be sampled.
         let sampled_peak = self
             .peak_resident_memory_kib
             .filter(|_| !self.limitations.resources);
         match sampled_peak.max(self.kernel_peak_memory_kib) {
-            Some(kib) => eprintln!("    Peak aggregate resident memory: {kib} KiB"),
-            None => eprintln!("    Peak aggregate resident memory: unavailable"),
+            Some(kib) => print_line!("    Peak aggregate resident memory: {kib} KiB"),
+            None => print_line!("    Peak aggregate resident memory: unavailable"),
         }
     }
 
@@ -370,11 +370,11 @@ impl ProcessObservation {
         }
 
         if limitations.is_empty() {
-            eprintln!("Observation limitations: none");
+            print_line!("Observation limitations: none");
         } else {
-            eprintln!("Observation limitations:");
+            print_line!("Observation limitations:");
             for limitation in limitations {
-                eprintln!("  - {limitation}");
+                print_line!("  - {limitation}");
             }
         }
     }
@@ -451,11 +451,11 @@ impl ProcessObservation {
         }
 
         if findings.is_empty() {
-            eprintln!("Notable findings: none");
+            print_line!("Notable findings: none");
         } else {
-            eprintln!("Notable findings:");
+            print_line!("Notable findings:");
             for finding in findings {
-                eprintln!("  - {finding}");
+                print_line!("  - {finding}");
             }
         }
     }
@@ -591,9 +591,11 @@ impl ObservedProcess {
 
     fn print(&self, depth: usize) {
         let indent = "  ".repeat(depth);
-        eprintln!(
+        print_line!(
             "{indent}- PID {} (parent PID {}): {}",
-            self.info.pid, self.info.parent_pid, self.info.command
+            self.info.pid,
+            self.info.parent_pid,
+            self.info.command
         );
     }
 }

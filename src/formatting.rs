@@ -5,12 +5,12 @@ use std::time::Duration;
 pub(crate) const MAX_DETAIL_ITEMS: usize = 8;
 
 pub(crate) fn print_path_samples(label: &str, paths: &[&PathBuf]) {
-    eprintln!("{label}:");
+    print_line!("{label}:");
     for path in paths.iter().take(MAX_DETAIL_ITEMS) {
-        eprintln!("      - {}", sanitize_process_text(&path.to_string_lossy()));
+        print_line!("      - {}", sanitize_process_text(&path.to_string_lossy()));
     }
     if paths.len() > MAX_DETAIL_ITEMS {
-        eprintln!("      - ... {} more", paths.len() - MAX_DETAIL_ITEMS);
+        print_line!("      - ... {} more", paths.len() - MAX_DETAIL_ITEMS);
     }
 }
 

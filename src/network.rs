@@ -139,15 +139,15 @@ impl NetworkObservation {
         process_snapshot_available: bool,
     ) {
         if !self.backend_available {
-            eprintln!("  Network connections: unavailable");
-            eprintln!(
+            print_line!("  Network connections: unavailable");
+            print_line!(
                 "  Network observation limits: native process socket metadata was unavailable; payloads are not captured."
             );
             return;
         }
 
         if self.connections.is_empty() {
-            eprintln!("  Network connections: none observed");
+            print_line!("  Network connections: none observed");
         } else {
             let remote_count = self
                 .connections
@@ -155,17 +155,17 @@ impl NetworkObservation {
                 .filter(|connection| connection.key.is_remote())
                 .count();
             let local_count = self.connections.len() - remote_count;
-            eprintln!("  Network connections:");
-            eprintln!("    Connection count: {}", self.connections.len());
-            eprintln!("    Local connections: {local_count}");
-            eprintln!("    Remote connections: {remote_count}");
+            print_line!("  Network connections:");
+            print_line!("    Connection count: {}", self.connections.len());
+            print_line!("    Local connections: {local_count}");
+            print_line!("    Remote connections: {remote_count}");
             for connection in self.connections.values().take(MAX_DETAIL_ITEMS) {
                 let classification = if connection.key.is_remote() {
                     "remote connection"
                 } else {
                     "local connection"
                 };
-                eprintln!(
+                print_line!(
                     "    - {} local {} -> remote {} ({}; {classification})",
                     connection.key.protocol.label(),
                     format_network_endpoint(&connection.key.local),
@@ -187,7 +187,7 @@ impl NetworkObservation {
                     })
                     .collect::<Vec<_>>();
                 if !associated_processes.is_empty() {
-                    eprintln!(
+                    print_line!(
                         "      Associated processes: {}",
                         associated_processes.join(", ")
                     );
@@ -200,7 +200,7 @@ impl NetworkObservation {
         } else {
             "endpoints are sampled from process socket descriptors; short-lived sockets may be missed; payloads are not captured."
         };
-        eprintln!("  Network observation limits: {limits}");
+        print_line!("  Network observation limits: {limits}");
     }
 
     pub(crate) fn remote_connections(&self) -> Vec<&NetworkConnection> {

@@ -1,3 +1,12 @@
+/// Writes a line to standard error. Unlike `eprintln!`, a closed pipe or full disk
+/// does not panic, which would replace the wrapped program's exit status.
+macro_rules! print_line {
+    ($($argument:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($argument)*);
+    }};
+}
+
 mod child;
 mod filesystem;
 mod formatting;
@@ -23,7 +32,7 @@ const OBSERVATION_INTERVAL: Duration = Duration::from_millis(50);
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let Some(program) = args.first() else {
-        eprintln!("usage: runlens <executable> [args...]");
+        print_line!("usage: runlens <executable> [args...]");
         exit(2);
     };
 
@@ -32,7 +41,7 @@ fn main() {
     let child_pid = match Command::new(program).args(&args[1..]).spawn() {
         Ok(child) => child.id(),
         Err(error) => {
-            eprintln!(
+            print_line!(
                 "runlens: failed to launch {:?}: {error} (launch failure; report not produced)",
                 program
             );
@@ -53,7 +62,7 @@ fn main() {
                 thread::sleep(OBSERVATION_INTERVAL);
             }
             Err(error) => {
-                eprintln!("runlens: failed to wait for {:?}: {error}", program);
+                print_line!("runlens: failed to wait for {:?}: {error}", program);
                 exit(1);
             }
         }
