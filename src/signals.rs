@@ -104,6 +104,22 @@ fn in_foreground() -> bool {
         .is_ok_and(|terminal| unsafe { libc::tcgetpgrp(terminal.as_raw_fd()) == libc::getpgrp() })
 }
 
+/// Call once the wrapped program has started. A Ctrl-C from before that reached
+/// RunLens alone, so it has to be forwarded.
+pub(crate) fn program_started() {
+    #[cfg(target_os = "macos")]
+    for sender in &SENDERS {
+        sender.store(0, Ordering::Relaxed);
+    }
+    let pending = PENDING_SIGNALS.swap(0, Ordering::Relaxed);
+    PENDING_SIGNALS.fetch_or(sent_to_runlens(pending), Ordering::Relaxed);
+}
+
+/// Treats signals from the terminal as sent to RunLens alone.
+fn sent_to_runlens(pending: u64) -> u64 {
+    (pending | pending >> TERMINAL_SHIFT) & u64::from(u32::MAX)
+}
+
 /// Must only be called while the child has not been reaped.
 pub(crate) fn forward_pending(child_pid: u32) {
     let pending = PENDING_SIGNALS.swap(0, Ordering::Relaxed);
@@ -156,4 +172,16 @@ pub(crate) fn terminate_with(signal: c_int) -> ! {
         libc::kill(libc::getpid(), signal);
     }
     exit(128 + signal);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwards_terminal_signals_from_before_the_program_started() {
+        let terminal_interrupt = 1 << (libc::SIGINT + TERMINAL_SHIFT);
+        assert_eq!(sent_to_runlens(terminal_interrupt), 1 << libc::SIGINT);
+        assert_eq!(sent_to_runlens(1 << libc::SIGTERM), 1 << libc::SIGTERM);
+    }
 }

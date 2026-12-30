@@ -48,6 +48,7 @@ fn main() {
         }
     };
     let started = Instant::now();
+    signals::program_started();
     let own_peak_memory_kib = child::own_peak_memory_kib();
     let mut observation = ProcessObservation::new(child_pid, env::current_dir().ok());
     observation.observe(&boundary, true);
