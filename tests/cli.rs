@@ -9,8 +9,10 @@ use std::io::Write;
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::net::{TcpListener, TcpStream, UdpSocket};
+#[cfg(unix)]
+use std::os::raw::c_int;
 #[cfg(target_os = "linux")]
-use std::os::raw::{c_int, c_ulong};
+use std::os::raw::c_ulong;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -1106,16 +1108,16 @@ fn reports_peak_memory_reached_between_samples() {
     assert!(peak >= 96 * 1024, "peak was {peak} KiB:\n{report}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static FIXTURE_SIGNALS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 extern "C" fn count_fixture_signal(_signal: c_int) {
     FIXTURE_SIGNALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Counts deliveries of one signal, then writes the count to a file.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn signal_count_fixture() {
     let Ok(directory) = std::env::var("RUNLENS_SIGNAL_FIXTURE_DIRECTORY") else {
@@ -1148,7 +1150,7 @@ fn signal_count_fixture() {
         .expect("signal fixture should record its count");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 enum SignalSource {
     /// Type this character on the controlling terminal.
     Key(u8),
@@ -1159,9 +1161,15 @@ enum SignalSource {
 }
 
 /// Runs the counting fixture under RunLens on its own terminal and returns how
-/// many times the fixture received `signal`.
-#[cfg(target_os = "linux")]
-fn signals_received_on_terminal(signal: c_int, source: SignalSource, own_group: bool) -> u32 {
+/// many times the fixture received `signal`. With `through_shell`, a shell starts
+/// RunLens as it would in a terminal window, so that the test is not its parent.
+#[cfg(unix)]
+fn signals_received_on_terminal(
+    signal: c_int,
+    source: SignalSource,
+    own_group: bool,
+    through_shell: bool,
+) -> u32 {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
 
@@ -1173,18 +1181,36 @@ fn signals_received_on_terminal(signal: c_int, source: SignalSource, own_group: 
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
             )
         },
         0,
         "pseudo-terminal should open"
     );
     let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    // Nobody reads the echoed keys, and macOS would wait for that on exit.
+    unsafe {
+        let mut settings = std::mem::zeroed::<libc::termios>();
+        assert_eq!(libc::tcgetattr(slave.as_raw_fd(), &mut settings), 0);
+        settings.c_lflag &= !libc::ECHO;
+        assert_eq!(
+            libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &settings),
+            0
+        );
+    }
     // Only the test may hold the master, or closing it would not hang up.
     unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_runlens"));
+    let binary = env!("CARGO_BIN_EXE_runlens");
+    let mut command = if through_shell {
+        let mut shell = Command::new("/bin/sh");
+        // The shell must outlive the signal and must not replace itself.
+        shell.args(["-c", "trap : INT QUIT; \"$@\"; exit 0", "shell", binary]);
+        shell
+    } else {
+        Command::new(binary)
+    };
     command
         .args(fixture_args("signal_count_fixture"))
         .env("RUNLENS_SIGNAL_FIXTURE_DIRECTORY", &sandbox.path)
@@ -1197,7 +1223,7 @@ fn signals_received_on_terminal(signal: c_int, source: SignalSource, own_group: 
     }
     unsafe {
         command.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -1238,40 +1264,40 @@ fn signals_received_on_terminal(signal: c_int, source: SignalSource, own_group: 
         .expect("signal count should be numeric")
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn delivers_terminal_interrupt_once() {
-    let count = signals_received_on_terminal(libc::SIGINT, SignalSource::Key(0x03), false);
+    let count = signals_received_on_terminal(libc::SIGINT, SignalSource::Key(0x03), false, true);
     assert_eq!(count, 1, "Ctrl-C should reach the program once");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn delivers_terminal_quit_once() {
-    let count = signals_received_on_terminal(libc::SIGQUIT, SignalSource::Key(0x1c), false);
+    let count = signals_received_on_terminal(libc::SIGQUIT, SignalSource::Key(0x1c), false, true);
     assert_eq!(count, 1, "Ctrl-\\ should reach the program once");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn forwards_terminal_interrupt_to_program_in_another_process_group() {
     // The terminal signals only RunLens's group, so RunLens has to pass it on.
-    let count = signals_received_on_terminal(libc::SIGINT, SignalSource::Key(0x03), true);
+    let count = signals_received_on_terminal(libc::SIGINT, SignalSource::Key(0x03), true, true);
     assert_eq!(count, 1);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn forwards_interrupt_sent_only_to_runlens() {
-    let count = signals_received_on_terminal(libc::SIGINT, SignalSource::Kill, false);
+    let count = signals_received_on_terminal(libc::SIGINT, SignalSource::Kill, false, false);
     assert_eq!(count, 1);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn forwards_hangup_when_leading_the_terminal_session() {
     // A hangup is first sent to the session leader alone, which here is RunLens.
-    let count = signals_received_on_terminal(libc::SIGHUP, SignalSource::Hangup, false);
+    let count = signals_received_on_terminal(libc::SIGHUP, SignalSource::Hangup, false, false);
     assert_eq!(count, 1);
 }
 

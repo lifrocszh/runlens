@@ -20,7 +20,7 @@ use crate::observation::{
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::MacOsObservationBoundary;
+pub(crate) use macos::{MacOsObservationBoundary, holds_terminal_master};
 
 #[cfg(target_os = "linux")]
 pub(crate) struct LinuxObservationBoundary;

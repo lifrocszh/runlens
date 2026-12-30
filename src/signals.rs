@@ -3,6 +3,8 @@
 use std::io::Write;
 use std::os::raw::c_int;
 use std::process::exit;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 const SIGNALS_TO_FORWARD: [c_int; 4] = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
@@ -45,12 +47,46 @@ fn from_terminal(info: *mut libc::siginfo_t) -> bool {
     !info.is_null() && unsafe { (*info).si_code } == libc::SI_KERNEL
 }
 
-/// macOS leaves `si_code` at zero and does not reliably set `si_pid`, so a
-/// terminal signal cannot be told apart from `kill`. Forward everything: the
-/// program may see Ctrl-C twice, but no signal is lost.
-#[cfg(not(target_os = "linux"))]
-fn from_terminal(_info: *mut libc::siginfo_t) -> bool {
+/// macOS leaves `si_code` at zero, but names the process that typed the key in
+/// `si_pid`. Keep it so that `forward_pending` can look at that process.
+#[cfg(target_os = "macos")]
+static SENDERS: [AtomicI32; TERMINAL_SHIFT as usize] =
+    [const { AtomicI32::new(0) }; TERMINAL_SHIFT as usize];
+
+#[cfg(target_os = "macos")]
+fn from_terminal(info: *mut libc::siginfo_t) -> bool {
+    if let Some(info) = unsafe { info.as_ref() } {
+        SENDERS[info.si_signo as usize].store(info.si_pid, Ordering::Relaxed);
+    }
     false
+}
+
+#[cfg(target_os = "linux")]
+fn typed_on_terminal(_signal: c_int) -> bool {
+    false // `from_terminal` has already told them apart.
+}
+
+/// Whether Ctrl-C or Ctrl-\ most likely caused this signal: RunLens is in the
+/// foreground and the sender holds a terminal's master side. A direct parent may
+/// both own the terminal and signal RunLens alone, so its signals always count as
+/// sent to RunLens. When unsure this says no: a duplicate is better than a loss.
+#[cfg(target_os = "macos")]
+fn typed_on_terminal(signal: c_int) -> bool {
+    if !matches!(signal, libc::SIGINT | libc::SIGQUIT) {
+        return false;
+    }
+    let sender = SENDERS[signal as usize].load(Ordering::Relaxed);
+    sender > 0
+        && sender != unsafe { libc::getppid() }
+        && in_foreground()
+        && crate::platform::holds_terminal_master(sender)
+}
+
+#[cfg(target_os = "macos")]
+fn in_foreground() -> bool {
+    use std::os::fd::AsRawFd;
+    std::fs::File::open("/dev/tty")
+        .is_ok_and(|terminal| unsafe { libc::tcgetpgrp(terminal.as_raw_fd()) == libc::getpgrp() })
 }
 
 /// Must only be called while the child has not been reaped.
@@ -64,8 +100,12 @@ pub(crate) fn forward_pending(child_pid: u32) {
     };
 
     for signal in SIGNALS_TO_FORWARD {
-        let sent_to_runlens = pending & (1 << signal) != 0;
-        let sent_by_terminal = pending & (1 << (signal + TERMINAL_SHIFT)) != 0;
+        let mut sent_to_runlens = pending & (1 << signal) != 0;
+        let mut sent_by_terminal = pending & (1 << (signal + TERMINAL_SHIFT)) != 0;
+        if sent_to_runlens && typed_on_terminal(signal) {
+            sent_to_runlens = false;
+            sent_by_terminal = true;
+        }
         if sent_to_runlens || (sent_by_terminal && !terminal_reaches_child(signal, child_pid)) {
             unsafe { libc::kill(child_pid, signal) };
         }

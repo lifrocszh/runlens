@@ -4,7 +4,7 @@ use std::mem::{offset_of, size_of};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::raw::c_char;
 use std::os::unix::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use libproc::bsd_info::BSDInfo;
@@ -241,6 +241,22 @@ fn read_process_info(pid: u32) -> Option<ProcessInfo> {
         read_storage_bytes: usage.as_ref().map(|usage| usage.ri_diskio_bytesread),
         write_storage_bytes: usage.as_ref().map(|usage| usage.ri_diskio_byteswritten),
     })
+}
+
+/// Whether the process has a pseudo-terminal's master side open, as terminal
+/// emulators do. False when its descriptors cannot be read.
+pub(crate) fn holds_terminal_master(pid: i32) -> bool {
+    let Ok(pid) = u32::try_from(pid) else {
+        return false;
+    };
+    MacOsObservationBoundary
+        .file_descriptors(pid)
+        .is_some_and(|snapshot| {
+            snapshot
+                .descriptors
+                .iter()
+                .any(|descriptor| descriptor.path == Path::new("/dev/ptmx"))
+        })
 }
 
 fn process_still_exists(pid: u32) -> bool {
