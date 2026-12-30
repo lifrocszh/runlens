@@ -18,6 +18,8 @@ static PENDING_SIGNALS: AtomicU32 = AtomicU32::new(0);
 /// Handles the signals to forward, except those RunLens was started with ignored,
 /// as under `nohup`. The wrapped program then inherits them ignored as well.
 pub(crate) fn install_handlers() {
+    // If inherited as ignored, the kernel would discard the program's exit status.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     let handler = record_signal as extern "C" fn(c_int, *mut libc::siginfo_t, *mut libc::c_void);
     for signal in SIGNALS_TO_FORWARD {
         unsafe {

@@ -1461,3 +1461,11 @@ fn keeps_ignored_signals_ignored_in_the_wrapped_program() {
     assert_eq!(output.stdout, b"survived");
     assert_eq!(output.status.code(), Some(0));
 }
+
+#[cfg(unix)]
+#[test]
+fn reports_exit_status_when_started_with_sigchld_ignored() {
+    let output = runlens_ignoring(&[libc::SIGCHLD], &["/bin/sh", "-c", "exit 3"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Exit status: 3"));
+}
