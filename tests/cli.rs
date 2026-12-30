@@ -1563,3 +1563,18 @@ fn reports_no_limitations_for_ordinary_activity() {
     let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
     assert!(report.contains("Observation limitations: none"), "{report}");
 }
+
+#[cfg(unix)]
+#[test]
+fn does_not_round_the_duration_up_to_the_next_sample() {
+    // The best of several runs, because other tests compete for the processor.
+    let shortest = (0..10)
+        .map(|_| {
+            let output = runlens(&["/bin/sleep", "0.02"]);
+            let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+            resource_value(&report, "Duration: ", "ms").expect("duration should be available")
+        })
+        .min()
+        .expect("there should be runs");
+    assert!((20..45).contains(&shortest), "shortest was {shortest} ms");
+}

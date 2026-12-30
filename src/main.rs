@@ -19,7 +19,6 @@ mod signals;
 use std::env;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, exit};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use formatting::format_command;
@@ -53,13 +52,14 @@ fn main() {
     let mut observation = ProcessObservation::new(child_pid, env::current_dir().ok());
     observation.observe(&boundary, true);
 
+    let exit_watch = child::ExitWatch::new(child_pid);
     let (status, usage) = loop {
+        exit_watch.wait(OBSERVATION_INTERVAL);
         match child::try_wait(child_pid) {
             Ok(Some(result)) => break result,
             Ok(None) => {
                 signals::forward_pending(child_pid);
                 observation.observe(&boundary, true);
-                thread::sleep(OBSERVATION_INTERVAL);
             }
             Err(error) => {
                 print_line!("runlens: failed to wait for {:?}: {error}", program);

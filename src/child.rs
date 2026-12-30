@@ -2,8 +2,10 @@
 //! resource totals for it and every descendant that was waited for.
 
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
+use std::time::Duration;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ResourceUsage {
@@ -31,6 +33,93 @@ impl ResourceUsage {
                 let bytes = |blocks| u64::try_from(blocks).unwrap_or(0).saturating_mul(512);
                 (bytes(usage.ru_inblock), bytes(usage.ru_oublock))
             }),
+        }
+    }
+}
+
+/// Wakes RunLens as soon as the wrapped program exits, so that the reported
+/// duration is not rounded up to the next sample.
+pub(crate) struct ExitWatch {
+    /// A pidfd on Linux, a kqueue on macOS. `None` falls back to sleeping.
+    descriptor: Option<OwnedFd>,
+}
+
+impl ExitWatch {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn new(pid: u32) -> Self {
+        // Close-on-exec is always set. Fails before Linux 5.3.
+        let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        Self {
+            descriptor: (descriptor >= 0)
+                .then(|| unsafe { OwnedFd::from_raw_fd(descriptor as libc::c_int) }),
+        }
+    }
+
+    /// Waits for the exit, a signal or the timeout, whichever comes first.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wait(&self, timeout: Duration) {
+        let Some(descriptor) = &self.descriptor else {
+            return std::thread::sleep(timeout);
+        };
+        let mut poll = libc::pollfd {
+            fd: descriptor.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut poll, 1, timeout.as_millis() as libc::c_int) };
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn new(pid: u32) -> Self {
+        let descriptor = unsafe { libc::kqueue() };
+        if descriptor < 0 {
+            return Self { descriptor: None };
+        }
+        let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor) };
+        let exit = libc::kevent {
+            ident: pid as libc::uintptr_t,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // Fails if the program has already exited; the caller then sleeps once.
+        let added = unsafe {
+            libc::kevent(
+                descriptor.as_raw_fd(),
+                &exit,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        Self {
+            descriptor: (added == 0).then_some(descriptor),
+        }
+    }
+
+    /// Waits for the exit, a signal or the timeout, whichever comes first.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn wait(&self, timeout: Duration) {
+        let Some(descriptor) = &self.descriptor else {
+            return std::thread::sleep(timeout);
+        };
+        let timeout = libc::timespec {
+            tv_sec: timeout.as_secs() as libc::time_t,
+            tv_nsec: timeout.subsec_nanos() as libc::c_long,
+        };
+        unsafe {
+            let mut event = std::mem::zeroed::<libc::kevent>();
+            libc::kevent(
+                descriptor.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                &mut event,
+                1,
+                &timeout,
+            );
         }
     }
 }
