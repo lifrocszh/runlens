@@ -517,7 +517,11 @@ fn reports_partial_observation_without_false_zeroes() {
         report.contains("unavailable") || report.contains("incomplete"),
         "{report}"
     );
-    assert!(!report.contains("Read bytes: 0 bytes"), "{report}");
+    // The kernel's totals do not depend on what could be read from /proc.
+    assert!(
+        resource_value(&report, "Read bytes: ", "bytes").is_some(),
+        "{report}"
+    );
 }
 
 #[test]
@@ -628,11 +632,11 @@ fn reports_filesystem_reads_and_separates_outside_paths() {
     assert!(!inside_section.contains(&outside.to_string_lossy().into_owned()));
     assert!(outside_section.contains(&outside.to_string_lossy().into_owned()));
     assert!(!outside_section.contains(&inside.to_string_lossy().into_owned()));
+    // Zero is correct here: the input is still in the page cache.
     assert!(
-        resource_value(&report, "Read bytes: ", "bytes").is_none_or(|bytes| bytes > 0),
-        "read byte total should be positive or unavailable:\n{report}"
+        resource_value(&report, "Read bytes: ", "bytes").is_some(),
+        "{report}"
     );
-    assert!(!report.contains("Read bytes: 0 bytes"), "{report}");
     assert!(
         !report.lines().any(|line| line.contains("Filesystem event")),
         "filesystem report should contain summaries, not raw events:\n{report}"
@@ -691,10 +695,9 @@ fn reports_filesystem_writes_and_byte_totals() {
         "{report}"
     );
     assert!(
-        resource_value(&report, "Write bytes: ", "bytes").is_none_or(|bytes| bytes > 0),
-        "write byte total should be positive or unavailable:\n{report}"
+        resource_value(&report, "Write bytes: ", "bytes").is_some(),
+        "{report}"
     );
-    assert!(!report.contains("Write bytes: 0 bytes"), "{report}");
 }
 
 #[test]
@@ -980,23 +983,30 @@ fn fixture_args(name: &str) -> Vec<String> {
     ]
 }
 
-/// Runs a command directly and returns the CPU milliseconds the kernel charged
-/// to it and the descendants it waited for.
+/// Runs a command directly and returns what the kernel charged to it and the
+/// descendants it waited for.
 #[cfg(unix)]
-fn kernel_cpu_millis(args: &[&str]) -> u64 {
+fn kernel_usage(args: &[&str]) -> libc::rusage {
     let pid = Command::new(args[0])
         .args(&args[1..])
         .spawn()
-        .expect("CPU fixture should start")
+        .expect("usage fixture should start")
         .id() as libc::pid_t;
     let mut status = 0;
     let mut usage = unsafe { std::mem::zeroed::<libc::rusage>() };
     assert_eq!(
         unsafe { libc::wait4(pid, &mut status, 0, &mut usage) },
         pid,
-        "CPU fixture should be waited for"
+        "usage fixture should be waited for"
     );
-    assert_eq!(status, 0, "CPU fixture should succeed");
+    assert_eq!(status, 0, "usage fixture should succeed");
+    usage
+}
+
+/// CPU milliseconds from `kernel_usage`.
+#[cfg(unix)]
+fn kernel_cpu_millis(args: &[&str]) -> u64 {
+    let usage = kernel_usage(args);
     let millis = |time: libc::timeval| time.tv_sec as u64 * 1_000 + time.tv_usec as u64 / 1_000;
     millis(usage.ru_utime) + millis(usage.ru_stime)
 }
@@ -1389,4 +1399,31 @@ fn keeps_observing_descendants_whose_parent_exited() {
         .expect("filesystem section should exist");
     assert!(filesystem.contains("orphan-output.txt"), "{report}");
     assert!(report.contains("Local connections: 1"), "{report}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn counts_storage_writes_of_children_exactly_once() {
+    // The first write happens before the child can be sampled. The later ones keep
+    // it alive to be sampled, and its parent is sampled again after reaping it.
+    let sandbox = TestDirectory::new("write-bytes");
+    let file = sandbox.path.join("output").to_string_lossy().into_owned();
+    let write = "dd if=/dev/zero bs=1M count=8 2>/dev/null";
+    let script =
+        format!("(({write}; sleep 0.2; {write}; sleep 0.2) > \"$1\"; sleep 0.2); sleep 0.2");
+    let args = ["/bin/sh", "-c", &script, "write-bytes", &file];
+    let expected = kernel_usage(&args).ru_oublock as u64 * 512;
+    if expected == 0 {
+        eprintln!("skipped: the temporary directory is not on storage");
+        return;
+    }
+    let output = runlens(&args);
+
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    let reported =
+        resource_value(&report, "Write bytes: ", "bytes").expect("write bytes should be available");
+    assert!(
+        reported.abs_diff(expected) < expected / 10,
+        "reported {reported} of {expected} bytes:\n{report}"
+    );
 }

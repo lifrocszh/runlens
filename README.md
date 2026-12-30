@@ -73,7 +73,7 @@ The filesystem boundary defaults to RunLens's current working directory. Observa
 - control characters in commands, process names, and paths are shown escaped (the command's own output is passed through unchanged);
 - macOS permissions may restrict process, file descriptor, or socket metadata;
 - filesystem paths are sampled from open descriptors and do not prove a completed operation;
-- byte totals are aggregate kernel-reported storage I/O and are not path-specific;
+- byte totals are aggregate kernel-reported storage I/O, not path-specific, so reads served from the page cache count as zero;
 - network payloads are never captured; and
 - surviving descendants are reported but not cleaned up.
 

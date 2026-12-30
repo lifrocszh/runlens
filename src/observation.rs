@@ -86,6 +86,7 @@ pub(crate) struct ProcessInfo {
     /// User and system CPU of children this process has already waited for.
     pub(crate) reaped_cpu_nanos: Option<(u64, u64)>,
     pub(crate) resident_memory_kib: Option<u64>,
+    /// On Linux these include children this process has already waited for.
     pub(crate) read_storage_bytes: Option<u64>,
     pub(crate) write_storage_bytes: Option<u64>,
 }
@@ -244,6 +245,9 @@ impl ProcessObservation {
         self.network
             .observe_pids(boundary, &processes, self.descendants.keys().copied());
         self.limitations.network |= self.network.is_limited();
+        let read_bytes = self.aggregate_storage_bytes(true);
+        let write_bytes = self.aggregate_storage_bytes(false);
+        self.limitations.filesystem |= read_bytes.is_none() || write_bytes.is_none();
         self.limitations.working_directory |= !self.filesystem.has_working_directory();
 
         eprintln!("\nRunLens report");
@@ -264,7 +268,7 @@ impl ProcessObservation {
         self.print_process_report(&processes, process_snapshot_available);
 
         eprintln!("Filesystem:");
-        self.filesystem.print_report();
+        self.filesystem.print_report(read_bytes, write_bytes);
 
         eprintln!("Network:");
         self.network
@@ -487,6 +491,30 @@ impl ProcessObservation {
             .filter_map(|process| process.cpu_nanos(user))
             .fold(0_u64, u64::saturating_add);
         Some(total.max(sampled) / 1_000_000)
+    }
+
+    /// Storage I/O of the wrapped program and its descendants, combined as for CPU.
+    fn aggregate_storage_bytes(&self, read: bool) -> Option<u64> {
+        let sampled = |process: &ObservedProcess| {
+            if read {
+                process.info.read_storage_bytes
+            } else {
+                process.info.write_storage_bytes
+            }
+        };
+        let add = |total: u64, process| total.checked_add(sampled(process)?);
+        match self.kernel_usage?.storage_bytes {
+            Some((read_bytes, write_bytes)) => self
+                .descendants
+                .values()
+                .filter(|descendant| !self.was_waited_for(descendant))
+                .try_fold(if read { read_bytes } else { write_bytes }, add),
+            None => self
+                .primary
+                .iter()
+                .chain(self.descendants.values())
+                .try_fold(0, add),
+        }
     }
 
     /// Whether the descendant exited under a parent in the observed tree, which

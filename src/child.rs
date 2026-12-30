@@ -11,6 +11,8 @@ pub(crate) struct ResourceUsage {
     pub(crate) system_cpu_nanos: u64,
     /// Largest resident size reached by any single process.
     pub(crate) max_resident_memory_kib: u64,
+    /// Bytes read from and written to storage. macOS counts operations instead.
+    pub(crate) storage_bytes: Option<(u64, u64)>,
 }
 
 impl ResourceUsage {
@@ -25,6 +27,10 @@ impl ResourceUsage {
             } else {
                 max_resident
             },
+            storage_bytes: cfg!(target_os = "linux").then(|| {
+                let bytes = |blocks| u64::try_from(blocks).unwrap_or(0).saturating_mul(512);
+                (bytes(usage.ru_inblock), bytes(usage.ru_oublock))
+            }),
         }
     }
 }
