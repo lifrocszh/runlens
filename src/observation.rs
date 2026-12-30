@@ -331,11 +331,10 @@ impl ProcessObservation {
             Some(milliseconds) => print_line!("    Aggregate system CPU: {milliseconds} ms"),
             None => print_line!("    Aggregate system CPU: unavailable"),
         }
-        // The kernel's peak holds even when a process could not be sampled.
-        let sampled_peak = self
+        match self
             .peak_resident_memory_kib
-            .filter(|_| !self.limitations.resources);
-        match sampled_peak.max(self.kernel_peak_memory_kib) {
+            .max(self.kernel_peak_memory_kib)
+        {
             Some(kib) => print_line!("    Peak aggregate resident memory: {kib} KiB"),
             None => print_line!("    Peak aggregate resident memory: unavailable"),
         }

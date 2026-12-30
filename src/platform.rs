@@ -218,15 +218,22 @@ fn read_process_io(pid: u32) -> (Option<u64>, Option<u64>) {
 
 #[cfg(target_os = "linux")]
 fn read_resident_memory_kib(pid: u32) -> Option<u64> {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    status.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        if fields.next()? != "VmRSS:" {
-            return None;
-        }
-        let value = fields.next()?.parse().ok()?;
-        (fields.next()? == "kB").then_some(value)
-    })
+    let status = match fs::read_to_string(format!("/proc/{pid}/status")) {
+        Ok(status) => status,
+        Err(error) => return process_exited(&error).then_some(0),
+    };
+    let Some(value) = status.lines().find_map(|line| line.strip_prefix("VmRSS:")) else {
+        // Zombies and exiting processes have already released their memory.
+        return Some(0);
+    };
+    value.trim().strip_suffix(" kB")?.parse().ok()
+}
+
+/// Whether reading a `/proc` entry failed because the process, or the descriptor,
+/// is gone. That is normal activity, not a restriction on what RunLens can see.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_exited(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
 }
 
 #[cfg(target_os = "linux")]

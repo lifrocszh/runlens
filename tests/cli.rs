@@ -1482,3 +1482,52 @@ fn preserves_exit_status_when_the_report_cannot_be_written() {
         .expect("runlens should start");
     assert_eq!(status.code(), Some(3));
 }
+
+/// Fills 48 MiB in two children at once while other children exit around them.
+#[cfg(target_os = "linux")]
+#[test]
+fn concurrent_memory_fixture() {
+    let Ok(role) = std::env::var("RUNLENS_CONCURRENT_MEMORY_FIXTURE") else {
+        return;
+    };
+    if role == "worker" {
+        let block = std::hint::black_box(vec![1_u8; 48 * 1024 * 1024]);
+        thread::sleep(Duration::from_millis(700));
+        drop(block);
+        return;
+    }
+    let mut zombie = Command::new("true").spawn().expect("child should start");
+    let mut workers = (0..2)
+        .map(|_| {
+            Command::new(std::env::current_exe().expect("fixture should have a path"))
+                .args(["--exact", "concurrent_memory_fixture"])
+                .env("RUNLENS_CONCURRENT_MEMORY_FIXTURE", "worker")
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("worker should start")
+        })
+        .collect::<Vec<_>>();
+    while workers
+        .iter_mut()
+        .any(|worker| worker.try_wait().expect("worker should be ours").is_none())
+    {
+        Command::new("true").status().expect("child should run");
+    }
+    zombie.wait().expect("zombie should be ours");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sums_memory_of_concurrent_processes_despite_exiting_ones() {
+    let output = runlens_with_env(
+        &fixture_args("concurrent_memory_fixture"),
+        &[("RUNLENS_CONCURRENT_MEMORY_FIXTURE", "parent")],
+    );
+
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    let peak = resource_value(&report, "Peak aggregate resident memory: ", "KiB")
+        .expect("peak memory should be available");
+    assert!(peak >= 96 * 1024, "peak was {peak} KiB:\n{report}");
+    assert!(!report.contains("CPU or memory counters"), "{report}");
+}
