@@ -109,7 +109,7 @@ fn path_without_deleted_suffix(path: &Path) -> PathBuf {
 
 #[cfg(target_os = "linux")]
 impl ObservationBoundary for LinuxObservationBoundary {
-    fn process_snapshot(&self, root_pid: u32, _known_pids: &[u32]) -> ProcessSnapshot {
+    fn process_snapshot(&self, root_pid: u32, known_pids: &[u32]) -> ProcessSnapshot {
         let mut snapshot = current_processes();
         snapshot.adopted_pids = snapshot
             .processes
@@ -118,6 +118,25 @@ impl ObservationBoundary for LinuxObservationBoundary {
             .map(|info| info.pid)
             .filter(|pid| !self.earlier_children.contains(pid))
             .collect();
+
+        // Finding children takes one read per process on the machine. Read the
+        // rest only for the processes that matter.
+        let mut children = HashMap::<u32, Vec<u32>>::new();
+        for info in snapshot.processes.values() {
+            children.entry(info.parent_pid).or_default().push(info.pid);
+        }
+        let mut pending = vec![root_pid];
+        pending.extend_from_slice(known_pids);
+        pending.extend_from_slice(&snapshot.adopted_pids);
+        let mut processes = HashMap::new();
+        while let Some(pid) = pending.pop() {
+            if let Some(mut info) = snapshot.processes.remove(&pid) {
+                read_process_details(&mut info);
+                processes.insert(pid, info);
+                pending.extend(children.remove(&pid).unwrap_or_default());
+            }
+        }
+        snapshot.processes = processes;
         snapshot
     }
 
@@ -186,6 +205,7 @@ fn current_processes() -> ProcessSnapshot {
     }
 }
 
+/// Reads what `/proc/PID/stat` holds; `read_process_details` adds the rest.
 #[cfg(target_os = "linux")]
 fn read_process_info(pid: u32) -> Option<ProcessInfo> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -202,23 +222,28 @@ fn read_process_info(pid: u32) -> Option<ProcessInfo> {
     let reaped_cpu_nanos = read_ticks(13).zip(read_ticks(14));
     let start_time = fields.get(19).and_then(|value| value.parse().ok());
     let comm = &stat[command_start..command_end];
-    let command =
-        read_command_line(pid).unwrap_or_else(|| format!("[{}]", sanitize_process_text(comm)));
-    let (read_storage_bytes, write_storage_bytes) = read_process_io(pid);
-
     Some(ProcessInfo {
         pid,
         parent_pid,
         start_time,
         state,
-        command,
+        command: format!("[{}]", sanitize_process_text(comm)),
         user_cpu_nanos,
         system_cpu_nanos,
         reaped_cpu_nanos,
-        resident_memory_kib: read_resident_memory_kib(pid),
-        read_storage_bytes,
-        write_storage_bytes,
+        resident_memory_kib: None,
+        read_storage_bytes: None,
+        write_storage_bytes: None,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_details(info: &mut ProcessInfo) {
+    if let Some(command) = read_command_line(info.pid) {
+        info.command = command;
+    }
+    info.resident_memory_kib = read_resident_memory_kib(info.pid);
+    (info.read_storage_bytes, info.write_storage_bytes) = read_process_io(info.pid);
 }
 
 #[cfg(target_os = "linux")]
@@ -292,4 +317,25 @@ fn cpu_ticks_to_nanos(ticks: u64) -> Option<u64> {
         .checked_mul(1_000_000_000)?
         .checked_div(u128::from(ticks_per_second))?;
     u64::try_from(nanos).ok()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_holds_only_the_wrapped_process_tree() {
+        let boundary = LinuxObservationBoundary {
+            // Children of other tests are not this snapshot's concern.
+            earlier_children: current_processes().processes.into_keys().collect(),
+        };
+        let own_pid = std::process::id();
+        let snapshot = boundary.process_snapshot(own_pid, &[]);
+        assert!(snapshot.processes[&own_pid].resident_memory_kib > Some(0));
+        assert!(
+            !snapshot
+                .processes
+                .contains_key(&std::os::unix::process::parent_id())
+        );
+    }
 }
