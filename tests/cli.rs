@@ -1800,3 +1800,42 @@ fn reports_no_limitations_for_a_program_without_open_files() {
     let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
     assert!(report.contains("Observation limitations: none"), "{report}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn first_thread_exits_fixture() {
+    let Ok(path) = std::env::var("RUNLENS_THREAD_FIXTURE_FILE") else {
+        return;
+    };
+    // This runs in a test thread; the forked child starts with it as first thread.
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        thread::spawn(move || {
+            let file = File::open(path).expect("file should open");
+            thread::sleep(Duration::from_millis(400));
+            drop(file);
+            unsafe { libc::_exit(0) };
+        });
+        unsafe { libc::syscall(libc::SYS_exit, 0) };
+    }
+    assert!(child > 0);
+    let mut status = 0;
+    unsafe { libc::waitpid(child, &mut status, 0) };
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn observes_programs_whose_first_thread_exited() {
+    let sandbox = TestDirectory::new("thread");
+    let input = sandbox.path.join("input");
+    fs::write(&input, "x").expect("input should be written");
+    let output = runlens_with_env(
+        &fixture_args("first_thread_exits_fixture"),
+        &[("RUNLENS_THREAD_FIXTURE_FILE", &input.to_string_lossy())],
+    );
+
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    assert!(report.contains("/input\n"), "{report}");
+    assert!(report.contains("Observation limitations: none"), "{report}");
+}

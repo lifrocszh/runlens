@@ -10,7 +10,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use crate::formatting::{MAX_DETAIL_ITEMS, truncate};
 use crate::observation::{ObservationBoundary, ProcessInfo};
 #[cfg(target_os = "linux")]
-use crate::platform::process_exited;
+use crate::platform::{process_directory, process_exited};
 
 pub(crate) struct NetworkObservation {
     connections: BTreeMap<NetworkConnectionKey, NetworkConnection>,
@@ -285,7 +285,7 @@ impl SocketRecord {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn read_socket_inodes(pid: u32) -> Option<(HashSet<u64>, bool)> {
-    let entries = match fs::read_dir(format!("/proc/{pid}/fd")) {
+    let entries = match fs::read_dir(format!("{}/fd", process_directory(pid))) {
         Ok(entries) => entries,
         Err(error) => return process_exited(&error).then(|| (HashSet::new(), false)),
     };
@@ -324,9 +324,10 @@ pub(crate) fn read_network_sockets(pid: u32) -> Option<(HashMap<u64, SocketRecor
     let mut read_any = false;
     let mut limited = false;
 
+    let directory = process_directory(pid);
     for protocol in protocols {
         let (table, ipv6) = protocol.table();
-        let contents = match fs::read_to_string(format!("/proc/{pid}/net/{table}")) {
+        let contents = match fs::read_to_string(format!("{directory}/net/{table}")) {
             Ok(contents) => contents,
             Err(error) => {
                 // The IPv6 tables do not exist where IPv6 is disabled.

@@ -155,7 +155,7 @@ impl ObservationBoundary for LinuxObservationBoundary {
             descriptors: Vec::new(),
             limited: false,
         };
-        let entries = match fs::read_dir(format!("/proc/{pid}/fd")) {
+        let entries = match fs::read_dir(format!("{}/fd", process_directory(pid))) {
             Ok(entries) => entries,
             Err(error) => return process_exited(&error).then_some(snapshot),
         };
@@ -215,6 +215,24 @@ fn current_processes() -> ProcessSnapshot {
     }
 }
 
+/// `/proc/PID`, or the directory of another thread if the first one has exited.
+/// The kernel then shows no memory, files or command under `/proc/PID` itself.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_directory(pid: u32) -> String {
+    let directory = format!("/proc/{pid}");
+    let first_thread_exited = fs::read_link(format!("{directory}/exe"))
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+    if !first_thread_exited {
+        return directory;
+    }
+    fs::read_dir(format!("{directory}/task"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .find(|thread| *thread.file_name() != *pid.to_string())
+        .map_or(directory, |thread| thread.path().display().to_string())
+}
+
 /// Reads what `/proc/PID/stat` holds; `read_process_details` adds the rest.
 #[cfg(target_os = "linux")]
 fn read_process_info(pid: u32) -> Option<ProcessInfo> {
@@ -224,7 +242,11 @@ fn read_process_info(pid: u32) -> Option<ProcessInfo> {
     let fields = stat[command_end + 2..]
         .split_whitespace()
         .collect::<Vec<_>>();
-    let state = fields.first()?.chars().next()?;
+    let mut state = fields.first()?.chars().next()?;
+    let threads = fields.get(17).and_then(|value| value.parse::<u32>().ok());
+    if state == 'Z' && threads > Some(1) {
+        state = 'S'; // Only the first thread has exited; the program still runs.
+    }
     let parent_pid = fields.get(1)?.parse().ok()?;
     let read_ticks = |index: usize| cpu_ticks_to_nanos(fields.get(index)?.parse().ok()?);
     let user_cpu_nanos = read_ticks(11);
@@ -249,10 +271,11 @@ fn read_process_info(pid: u32) -> Option<ProcessInfo> {
 
 #[cfg(target_os = "linux")]
 fn read_process_details(info: &mut ProcessInfo) {
-    if let Some(command) = read_command_line(info.pid) {
+    let directory = process_directory(info.pid);
+    if let Some(command) = read_command_line(&directory) {
         info.command = command;
     }
-    info.resident_memory_kib = read_resident_memory_kib(info.pid);
+    info.resident_memory_kib = read_resident_memory_kib(&directory);
     (info.read_storage_bytes, info.write_storage_bytes) = read_process_io(info.pid);
 }
 
@@ -280,8 +303,8 @@ fn read_process_io(pid: u32) -> (Option<u64>, Option<u64>) {
 }
 
 #[cfg(target_os = "linux")]
-fn read_resident_memory_kib(pid: u32) -> Option<u64> {
-    let status = match fs::read_to_string(format!("/proc/{pid}/status")) {
+fn read_resident_memory_kib(directory: &str) -> Option<u64> {
+    let status = match fs::read_to_string(format!("{directory}/status")) {
         Ok(status) => status,
         Err(error) => return process_exited(&error).then_some(0),
     };
@@ -300,8 +323,8 @@ pub(crate) fn process_exited(error: &io::Error) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn read_command_line(pid: u32) -> Option<String> {
-    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+fn read_command_line(directory: &str) -> Option<String> {
+    let bytes = fs::read(format!("{directory}/cmdline")).ok()?;
     format_process_command(bytes.split(|byte| *byte == 0))
 }
 
