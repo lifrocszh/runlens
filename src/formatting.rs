@@ -100,7 +100,7 @@ fn format_argument(argument: &OsStr) -> String {
         return text.into_owned();
     }
 
-    if text.chars().any(char::is_control) {
+    if text.chars().any(needs_escape) {
         // ANSI-C quoting keeps the command unambiguous and safe to paste.
         let quoted = text.replace('\\', "\\\\").replace('\'', "\\'");
         return format!("$'{}'", escape_control_characters(&quoted));
@@ -109,7 +109,25 @@ fn format_argument(argument: &OsStr) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// Makes control characters visible so that they cannot drive the terminal.
+/// Control characters, and characters that hide or reorder text or break lines.
+fn needs_escape(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+/// Makes such characters visible so that they cannot forge report text or drive
+/// the terminal.
 fn escape_control_characters(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
@@ -120,8 +138,13 @@ fn escape_control_characters(text: &str) -> String {
             character if character.is_ascii_control() => {
                 escaped.push_str(&format!("\\x{:02x}", u32::from(character)));
             }
-            character if character.is_control() => {
-                escaped.push_str(&format!("\\u{:04x}", u32::from(character)));
+            character if needs_escape(character) => {
+                let code = u32::from(character);
+                escaped.push_str(&if code > 0xffff {
+                    format!("\\U{code:08x}")
+                } else {
+                    format!("\\u{code:04x}")
+                });
             }
             character => escaped.push(character),
         }
@@ -199,6 +222,20 @@ mod tests {
             assert!(!output.chars().any(char::is_control), "{output:?}");
         }
         assert_eq!(sanitize_process_text("a\nb\x1b[31m é"), r"a b\x1b[31m é");
+    }
+
+    #[test]
+    fn escapes_characters_that_hide_or_reorder_text() {
+        let text = "a\u{202e}b\u{2028}c\u{200b}d\u{e0041}";
+        assert_eq!(
+            sanitize_process_text(text),
+            r"a\u202eb\u2028c\u200bd\U000e0041"
+        );
+        assert_eq!(
+            format_command(&[text]),
+            r"$'a\u202eb\u2028c\u200bd\U000e0041'"
+        );
+        assert_eq!(sanitize_process_text("日本語 café 🎉"), "日本語 café 🎉");
     }
 
     #[test]
