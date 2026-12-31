@@ -37,6 +37,7 @@ fn main() {
 
     signals::install_handlers();
     let boundary = new_observation_boundary();
+    let started = Instant::now();
     let child_pid = match Command::new(program).args(&args[1..]).spawn() {
         Ok(child) => child.id(),
         Err(error) => {
@@ -47,7 +48,6 @@ fn main() {
             exit(1);
         }
     };
-    let started = Instant::now();
     signals::program_started();
     let own_peak_memory_kib = child::own_peak_memory_kib();
     let mut observation = ProcessObservation::new(child_pid, &args, env::current_dir().ok());
