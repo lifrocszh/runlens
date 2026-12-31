@@ -1,11 +1,15 @@
 #[cfg(target_os = "linux")]
 use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "linux")]
+use std::ffi::OsStr;
+#[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::io;
 #[cfg(target_os = "linux")]
 use std::os::raw::{c_int, c_long};
+#[cfg(target_os = "linux")]
+use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 #[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 
@@ -74,6 +78,9 @@ fn read_fd_access(fd_path: &Path) -> io::Result<(bool, bool)> {
         .find_map(|line| u32::from_str_radix(line.strip_prefix("flags:")?.trim(), 8).ok())
         .ok_or_else(invalid)?;
 
+    if flags & libc::O_PATH as u32 != 0 {
+        return Ok((false, false)); // Names the file without giving access to it.
+    }
     match flags & 0o3 {
         0 => Ok((true, false)),
         1 => Ok((false, true)),
@@ -87,29 +94,27 @@ fn read_fd_access(fd_path: &Path) -> io::Result<(bool, bool)> {
 fn read_file_descriptor(fd_path: &Path) -> io::Result<Option<FileDescriptor>> {
     let target = fs::read_link(fd_path)?;
     let metadata = fs::metadata(fd_path)?;
-    if !metadata.is_file() && !metadata.is_dir() {
+    let in_memory = target.as_os_str().as_bytes().starts_with(b"/memfd:");
+    if in_memory || !metadata.is_file() && !metadata.is_dir() {
         return Ok(None);
     }
     let (read, write) = read_fd_access(fd_path)?;
+    // The kernel marks deleted files, but a file can also have such a name.
+    let path = match target.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+        Some(path) if metadata.nlink() == 0 => PathBuf::from(OsStr::from_bytes(path)),
+        _ => target,
+    };
     let number = fd_path
         .file_name()
         .and_then(|name| name.to_str()?.parse().ok())
         .ok_or(io::ErrorKind::InvalidData)?;
     Ok(Some(FileDescriptor {
         number,
-        path: path_without_deleted_suffix(&target),
+        path,
         directory: metadata.is_dir(),
         read,
         write,
     }))
-}
-
-#[cfg(target_os = "linux")]
-fn path_without_deleted_suffix(path: &Path) -> PathBuf {
-    let text = path.to_string_lossy();
-    text.strip_suffix(" (deleted)")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| path.to_path_buf())
 }
 
 #[cfg(target_os = "linux")]

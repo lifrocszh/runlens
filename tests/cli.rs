@@ -1689,3 +1689,47 @@ fn does_not_report_output_files_as_scanning() {
     assert!(report.contains("Write-capable files: 30"), "{report}");
     assert!(!report.contains("scanning"), "{report}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unusual_descriptors_fixture() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Ok(directory) = std::env::var("RUNLENS_UNUSUAL_FIXTURE_DIRECTORY") else {
+        return;
+    };
+    let directory = PathBuf::from(directory);
+    let removed = File::create(directory.join("removed")).expect("file should open");
+    fs::remove_file(directory.join("removed")).expect("file should be removed");
+    let named = File::create(directory.join("named (deleted)")).expect("file should open");
+    fs::write(directory.join("path-only"), "").expect("file should be written");
+    let path_only = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(directory.join("path-only"))
+        .expect("path should open");
+    let memory = unsafe { libc::memfd_create(c"in-memory".as_ptr(), 0) };
+    assert!(memory >= 0);
+    thread::sleep(Duration::from_millis(400));
+    drop((removed, named, path_only));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reports_descriptor_paths_accurately() {
+    let sandbox = TestDirectory::new("unusual");
+    let output = runlens_with_env(
+        &fixture_args("unusual_descriptors_fixture"),
+        &[(
+            "RUNLENS_UNUSUAL_FIXTURE_DIRECTORY",
+            &sandbox.path.to_string_lossy(),
+        )],
+    );
+
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    assert!(report.contains("/removed\n"), "{report}");
+    assert!(report.contains("/named (deleted)\n"), "{report}");
+    assert!(!report.contains("path-only"), "{report}");
+    assert!(!report.contains("in-memory"), "{report}");
+}
