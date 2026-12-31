@@ -50,7 +50,7 @@ fn main() {
     let started = Instant::now();
     signals::program_started();
     let own_peak_memory_kib = child::own_peak_memory_kib();
-    let mut observation = ProcessObservation::new(child_pid, env::current_dir().ok());
+    let mut observation = ProcessObservation::new(child_pid, &args, env::current_dir().ok());
     observation.observe(&boundary, true);
 
     let exit_watch = child::ExitWatch::new(child_pid);

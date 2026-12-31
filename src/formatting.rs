@@ -155,6 +155,18 @@ pub(crate) fn format_signal(signal: i32) -> String {
     format!("{name} ({signal})")
 }
 
+/// Joins a process's arguments for display, or `None` if there are none.
+pub(crate) fn format_process_command<'a>(
+    arguments: impl Iterator<Item = &'a [u8]>,
+) -> Option<String> {
+    let command = arguments
+        .filter(|argument| !argument.is_empty())
+        .map(|argument| sanitize_process_text(&String::from_utf8_lossy(argument)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!command.is_empty()).then_some(command)
+}
+
 /// Cleans text from the wrapped program for a one-line report entry: line breaks
 /// and tabs become spaces, other control characters are escaped.
 pub(crate) fn sanitize_process_text(text: &str) -> String {

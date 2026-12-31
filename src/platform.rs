@@ -10,7 +10,7 @@ use std::os::raw::{c_int, c_long};
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
-use crate::formatting::sanitize_process_text;
+use crate::formatting::{format_process_command, sanitize_process_text};
 #[cfg(target_os = "linux")]
 use crate::network::{read_network_sockets, read_socket_inodes};
 #[cfg(target_os = "linux")]
@@ -292,13 +292,7 @@ pub(crate) fn process_exited(error: &io::Error) -> bool {
 #[cfg(target_os = "linux")]
 fn read_command_line(pid: u32) -> Option<String> {
     let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let command = bytes
-        .split(|byte| *byte == 0)
-        .filter(|argument| !argument.is_empty())
-        .map(|argument| sanitize_process_text(&String::from_utf8_lossy(argument)))
-        .collect::<Vec<_>>()
-        .join(" ");
-    (!command.is_empty()).then_some(command)
+    format_process_command(bytes.split(|byte| *byte == 0))
 }
 
 #[cfg(target_os = "linux")]

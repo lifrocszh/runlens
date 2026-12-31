@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::child::ResourceUsage;
 use crate::filesystem::FilesystemObservation;
 use crate::formatting::{
-    MAX_DETAIL_ITEMS, format_duration, format_examples, format_path_examples, format_signal,
-    pluralize, sanitize_process_text,
+    MAX_DETAIL_ITEMS, format_duration, format_examples, format_path_examples,
+    format_process_command, format_signal, pluralize, sanitize_process_text,
 };
 use crate::network::{NetworkObservation, SocketRecord};
 
@@ -14,6 +16,7 @@ const EXCESSIVE_SCAN_PATHS: usize = 25;
 
 pub(crate) struct ProcessObservation {
     root_pid: u32,
+    root_command: Option<String>,
     primary: Option<ObservedProcess>,
     descendants: BTreeMap<u32, ObservedProcess>,
     peak_resident_memory_kib: Option<u64>,
@@ -100,9 +103,17 @@ pub(crate) struct ProcessInfo {
 }
 
 impl ProcessObservation {
-    pub(crate) fn new(root_pid: u32, working_directory: Option<PathBuf>) -> Self {
+    /// `arguments` are those the wrapped program was started with.
+    pub(crate) fn new(
+        root_pid: u32,
+        arguments: &[OsString],
+        working_directory: Option<PathBuf>,
+    ) -> Self {
         Self {
             root_pid,
+            root_command: format_process_command(
+                arguments.iter().map(|argument| argument.as_bytes()),
+            ),
             primary: None,
             descendants: BTreeMap::new(),
             peak_resident_memory_kib: None,
@@ -145,7 +156,12 @@ impl ProcessObservation {
             match &mut self.primary {
                 Some(primary) => primary.update(info),
                 None => {
-                    self.primary = Some(ObservedProcess::new(info, 0));
+                    let mut primary = ObservedProcess::new(info, 0);
+                    // It may already have exited and lost its arguments.
+                    if let Some(command) = self.root_command.take_if(|_| !info.is_alive()) {
+                        primary.info.command = command;
+                    }
+                    self.primary = Some(primary);
                 }
             }
         }
@@ -590,7 +606,11 @@ impl ObservedProcess {
     fn update(&mut self, info: &ProcessInfo) {
         self.info.state = info.state;
         self.info.start_time = info.start_time;
-        self.info.command.clone_from(&info.command);
+        // An exiting process loses its arguments, which leaves only `[name]`.
+        if info.is_alive() && (!info.command.starts_with('[') || self.info.command.starts_with('['))
+        {
+            self.info.command.clone_from(&info.command);
+        }
         if info.user_cpu_nanos.is_some() {
             self.info.user_cpu_nanos = info.user_cpu_nanos;
         }
@@ -683,11 +703,29 @@ mod tests {
     fn observe(snapshots: Vec<Vec<ProcessInfo>>) -> ProcessObservation {
         let count = snapshots.len();
         let boundary = Snapshots(RefCell::new(snapshots));
-        let mut observation = ProcessObservation::new(ROOT, None);
+        let mut observation = ProcessObservation::new(ROOT, &["root command".into()], None);
         for index in 1..=count {
             observation.observe(&boundary, index < count);
         }
         observation
+    }
+
+    #[test]
+    fn keeps_the_command_of_a_process_that_exited() {
+        let mut zombie = process(101, ROOT, 11);
+        zombie.state = 'Z';
+        zombie.command = "[name]".to_owned();
+        let mut zombie_root = process(ROOT, 1, 10);
+        zombie_root.state = 'Z';
+        zombie_root.command = "[root]".to_owned();
+
+        let observation = observe(vec![
+            vec![zombie_root.clone(), process(101, ROOT, 11)],
+            vec![zombie_root, zombie],
+        ]);
+        assert_eq!(observation.descendants[&101].info.command, "process 101");
+        let primary = observation.primary.expect("root should be observed");
+        assert_eq!(primary.info.command, "root command");
     }
 
     #[test]
