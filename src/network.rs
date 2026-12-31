@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 #[cfg(target_os = "linux")]
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::formatting::{MAX_DETAIL_ITEMS, sanitize_process_text};
+use crate::formatting::{MAX_DETAIL_ITEMS, truncate};
 use crate::observation::{ObservationBoundary, ProcessInfo};
 #[cfg(target_os = "linux")]
 use crate::platform::process_exited;
@@ -171,7 +171,7 @@ impl NetworkObservation {
                             }
                             Some(_) => "",
                         };
-                        format!("PID {pid}{status}: {}", sanitize_process_text(command))
+                        format!("PID {pid}{status}: {}", truncate(command))
                     })
                     .collect::<Vec<_>>();
                 if !associated_processes.is_empty() {

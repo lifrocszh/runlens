@@ -8,11 +8,13 @@ use crate::child::ResourceUsage;
 use crate::filesystem::FilesystemObservation;
 use crate::formatting::{
     MAX_DETAIL_ITEMS, format_duration, format_examples, format_path_examples,
-    format_process_command, format_signal, pluralize, sanitize_process_text,
+    format_process_command, format_signal, pluralize, truncate,
 };
 use crate::network::{NetworkObservation, SocketRecord};
 
 const EXCESSIVE_SCAN_PATHS: usize = 25;
+const MAX_LISTED_PROCESSES: usize = 50;
+const MAX_TREE_INDENT: usize = 20;
 
 pub(crate) struct ProcessObservation {
     root_pid: u32,
@@ -337,6 +339,39 @@ impl ProcessObservation {
             .collect()
     }
 
+    /// The process tree with each process listed under its parent.
+    fn process_tree(&self) -> Vec<String> {
+        let mut children = BTreeMap::<u32, Vec<&ProcessInfo>>::new();
+        let mut roots = self
+            .primary
+            .iter()
+            .map(|primary| &primary.info)
+            .collect::<Vec<_>>();
+        for descendant in self.descendants.values() {
+            let info = &descendant.info;
+            if info.parent_pid == self.root_pid || self.descendants.contains_key(&info.parent_pid) {
+                children.entry(info.parent_pid).or_default().push(info);
+            } else {
+                roots.push(info); // An orphan whose parent was never seen.
+            }
+        }
+
+        let mut lines = Vec::new();
+        let mut pending = roots
+            .into_iter()
+            .rev()
+            .map(|info| (info, 1))
+            .collect::<Vec<_>>();
+        while let Some((info, depth)) = pending.pop() {
+            lines.push(info.describe(depth));
+            // Removing them also ends any cycle that reused PIDs could form.
+            for child in children.remove(&info.pid).into_iter().flatten().rev() {
+                pending.push((child, depth + 1));
+            }
+        }
+        limit_lines(lines)
+    }
+
     fn print_process_report(&self) {
         let descendant_label = pluralize(self.descendants.len(), "descendant", "descendants");
         if self.snapshot_complete {
@@ -348,20 +383,18 @@ impl ProcessObservation {
             print_line!("  Process count: unavailable");
         }
         print_line!("  Process tree:");
-        if let Some(primary) = &self.primary {
-            primary.info.print(1);
-        } else {
+        if self.primary.is_none() {
             print_line!("    - primary process unavailable");
         }
-        for descendant in self.descendants.values() {
-            descendant.info.print(descendant.depth + 1);
+        for line in self.process_tree() {
+            print_line!("{line}");
         }
 
         if self.snapshot_complete {
             let survivors = self.survivors();
             print_line!("  Surviving descendants: {}", survivors.len());
-            for survivor in survivors {
-                survivor.print(2);
+            for line in limit_lines(survivors.iter().map(|info| info.describe(2)).collect()) {
+                print_line!("{line}");
             }
         } else {
             print_line!("  Surviving descendants: unavailable");
@@ -428,11 +461,19 @@ impl ProcessObservation {
     fn print_findings(&self, exit_code: Option<i32>) {
         let mut findings = Vec::new();
 
-        for survivor in self.survivors() {
+        let survivors = self.survivors();
+        for survivor in survivors.iter().take(MAX_DETAIL_ITEMS) {
             findings.push(format!(
                 "surviving descendant PID {} ({}) remains alive; inspect or stop it after confirming it is not needed",
                 survivor.pid,
-                sanitize_process_text(&survivor.command),
+                truncate(&survivor.command),
+            ));
+        }
+
+        if survivors.len() > MAX_DETAIL_ITEMS {
+            findings.push(format!(
+                "... {} more surviving descendants",
+                survivors.len() - MAX_DETAIL_ITEMS
             ));
         }
 
@@ -584,6 +625,15 @@ impl ProcessObservation {
     }
 }
 
+fn limit_lines(mut lines: Vec<String>) -> Vec<String> {
+    if lines.len() > MAX_LISTED_PROCESSES {
+        let hidden = lines.len() - MAX_LISTED_PROCESSES;
+        lines.truncate(MAX_LISTED_PROCESSES);
+        lines.push(format!("    - ... {hidden} more"));
+    }
+    lines
+}
+
 impl ObservedProcess {
     fn new(info: &ProcessInfo, depth: usize) -> Self {
         Self {
@@ -632,14 +682,14 @@ impl ObservedProcess {
 }
 
 impl ProcessInfo {
-    fn print(&self, depth: usize) {
-        let indent = "  ".repeat(depth);
-        print_line!(
+    fn describe(&self, depth: usize) -> String {
+        let indent = "  ".repeat(depth.min(MAX_TREE_INDENT));
+        format!(
             "{indent}- PID {} (parent PID {}): {}",
             self.pid,
             self.parent_pid,
-            self.command
-        );
+            truncate(&self.command)
+        )
     }
 
     pub(crate) fn is_alive(&self) -> bool {
@@ -726,6 +776,47 @@ mod tests {
         assert_eq!(observation.descendants[&101].info.command, "process 101");
         let primary = observation.primary.expect("root should be observed");
         assert_eq!(primary.info.command, "root command");
+    }
+
+    #[test]
+    fn lists_each_process_under_its_parent() {
+        let observation = observe(vec![
+            vec![
+                process(ROOT, 1, 10),
+                process(101, ROOT, 11),
+                process(102, ROOT, 12),
+                process(103, 101, 13),
+            ],
+            vec![],
+        ]);
+        let pids = observation
+            .process_tree()
+            .iter()
+            .map(|line| line.split(" (").next().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            pids,
+            [
+                "  - PID 100",
+                "    - PID 101",
+                "      - PID 103",
+                "    - PID 102"
+            ]
+        );
+    }
+
+    #[test]
+    fn limits_the_size_of_the_process_tree() {
+        let mut processes = vec![process(ROOT, 1, 10)];
+        for pid in 101..400 {
+            let mut info = process(pid, pid - 1, 11);
+            info.command = "x".repeat(100_000);
+            processes.push(info);
+        }
+        let tree = observe(vec![processes, vec![]]).process_tree();
+        assert_eq!(tree.len(), MAX_LISTED_PROCESSES + 1);
+        assert_eq!(tree.last().map(String::as_str), Some("    - ... 250 more"));
+        assert!(tree.iter().all(|line| line.len() < 400));
     }
 
     #[test]

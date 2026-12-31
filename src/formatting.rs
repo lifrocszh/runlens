@@ -155,6 +155,15 @@ pub(crate) fn format_signal(signal: i32) -> String {
     format!("{name} ({signal})")
 }
 
+/// Shortens a process command, which can be megabytes long.
+pub(crate) fn truncate(text: &str) -> String {
+    const MAX_CHARACTERS: usize = 200;
+    match text.char_indices().nth(MAX_CHARACTERS) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
 /// Joins a process's arguments for display, or `None` if there are none.
 pub(crate) fn format_process_command<'a>(
     arguments: impl Iterator<Item = &'a [u8]>,
