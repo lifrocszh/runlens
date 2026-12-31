@@ -455,16 +455,13 @@ fn forwards_signal_and_preserves_signal_termination() {
         .spawn()
         .expect("runlens should start signal fixture");
 
-    for _ in 0..100 {
-        if marker_path.exists() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    let child_pid = fs::read_to_string(&marker_path)
-        .expect("signal fixture should write child PID")
-        .parse::<u32>()
-        .expect("signal fixture PID should be numeric");
+    // The file exists before the shell writes to it, so wait for its content.
+    let child_pid = (0..500)
+        .find_map(|_| {
+            thread::sleep(Duration::from_millis(10));
+            fs::read_to_string(&marker_path).ok()?.parse::<u32>().ok()
+        })
+        .expect("signal fixture should write its PID");
     cleanup.pid = Some(child_pid);
 
     let kill_status = Command::new("kill")
@@ -810,6 +807,7 @@ fn reports_loopback_udp_connection_without_payload() {
 #[test]
 fn reports_remote_network_activity_as_a_notable_finding() {
     let Some(listener) = LoopbackListener::non_loopback() else {
+        eprintln!("skipped: this machine has no address besides loopback");
         return;
     };
     let fixture = std::env::current_exe()
