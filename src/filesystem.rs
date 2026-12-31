@@ -148,7 +148,8 @@ impl FilesystemObservation {
     }
 
     pub(crate) fn scanned_path_count(&self) -> usize {
-        self.paths.len() + self.directories.len()
+        // Files that are also written are more likely output than scanned input.
+        self.all_accesses().filter(|access| !access.write).count()
     }
 
     pub(crate) fn outside_paths(&self) -> Vec<PathBuf> {
@@ -163,6 +164,10 @@ impl FilesystemObservation {
             .filter(|path| is_sensitive_path(path, self.working_directory.as_deref()))
             .cloned()
             .collect()
+    }
+
+    fn all_accesses(&self) -> impl Iterator<Item = &FileAccess> {
+        self.paths.values().chain(self.directories.values())
     }
 
     fn all_paths(&self) -> impl Iterator<Item = &PathBuf> {

@@ -1675,3 +1675,17 @@ fn does_not_attribute_redirected_output_to_the_wrapped_program() {
         "{report}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn does_not_report_output_files_as_scanning() {
+    let sandbox = TestDirectory::new("outputs");
+    // Shells only promise single-digit descriptors, so use several of them.
+    let script = "n=0; while [ $n -lt 5 ]; do (exec 3>a$n 4>b$n 5>c$n 6>d$n 7>e$n 8>f$n; \
+                  sleep 0.4) & n=$((n + 1)); done; wait";
+    let output = runlens_in(&sandbox.path, &["/bin/sh", "-c", script]);
+
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    assert!(report.contains("Write-capable files: 30"), "{report}");
+    assert!(!report.contains("scanning"), "{report}");
+}
