@@ -1564,17 +1564,33 @@ fn reports_no_limitations_for_ordinary_activity() {
 
 #[cfg(unix)]
 #[test]
+fn busy_fixture() {
+    if std::env::var_os("RUNLENS_BUSY_FIXTURE").is_none() {
+        return;
+    }
+    // Not a sleep, which macOS can end tens of milliseconds late.
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_millis(20) {
+        std::hint::spin_loop();
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn does_not_round_the_duration_up_to_the_next_sample() {
-    // The best of several runs, because other tests compete for the processor.
-    let shortest = (0..10)
+    // The median, because other tests compete for the processor.
+    let mut durations = (0..21)
         .map(|_| {
-            let output = runlens(&["/bin/sleep", "0.02"]);
+            let output = runlens_with_env(
+                &fixture_args("busy_fixture"),
+                &[("RUNLENS_BUSY_FIXTURE", "1")],
+            );
             let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
             resource_value(&report, "Duration: ", "ms").expect("duration should be available")
         })
-        .min()
-        .expect("there should be runs");
-    assert!((20..45).contains(&shortest), "shortest was {shortest} ms");
+        .collect::<Vec<_>>();
+    durations.sort_unstable();
+    assert!((20..45).contains(&durations[10]), "{durations:?}");
 }
 
 #[cfg(unix)]
