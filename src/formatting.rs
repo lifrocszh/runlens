@@ -34,32 +34,50 @@ pub(crate) fn format_examples(examples: &[String], total: usize) -> String {
     result
 }
 
-pub(crate) fn is_sensitive_path(path: &Path) -> bool {
-    let text = path.to_string_lossy().to_ascii_lowercase();
-    if text.starts_with("/etc/") || text.starts_with("/root/") {
-        return true;
-    }
-
-    let sensitive_components = [".aws", ".config", ".gnupg", ".kube", ".ssh"];
-    if path.components().any(|component| {
-        let component = component.as_os_str().to_string_lossy().to_ascii_lowercase();
-        sensitive_components.contains(&component.as_str())
-    }) {
-        return true;
-    }
-
-    [
-        "password",
-        "passwd",
-        "secret",
-        "token",
+/// Whether the path looks like it holds credentials. Directories above the working
+/// directory are not considered when the path is inside it, because a project's own
+/// location says nothing about its files.
+pub(crate) fn is_sensitive_path(path: &Path, working_directory: Option<&Path>) -> bool {
+    const DIRECTORIES: [&str; 5] = [".aws", ".config", ".gnupg", ".kube", ".ssh"];
+    const FILES: [&str; 11] = [
+        ".env",
+        ".git-credentials",
+        ".netrc",
+        ".npmrc",
+        ".pgpass",
+        ".pypirc",
+        "gshadow",
+        "id_ecdsa",
+        "id_ed25519",
+        "id_rsa",
+        "shadow",
+    ];
+    const WORDS: [&str; 10] = [
         "credential",
-        "private_key",
-    ]
-    .iter()
-    .any(|marker| text.contains(marker))
-        || text.ends_with(".pem")
-        || text.ends_with(".key")
+        "credentials",
+        "passwd",
+        "password",
+        "passwords",
+        "secret",
+        "secrets",
+        "sudoers",
+        "token",
+        "tokens",
+    ];
+
+    let relative = working_directory.and_then(|directory| path.strip_prefix(directory).ok());
+    relative.unwrap_or(path).components().any(|component| {
+        let name = component.as_os_str().to_string_lossy().to_ascii_lowercase();
+        DIRECTORIES.contains(&name.as_str())
+            || FILES.contains(&name.as_str())
+            || name.starts_with(".env.")
+            || name.ends_with(".pem")
+            || name.ends_with(".key")
+            || name.contains("private_key")
+            || name
+                .split(|character: char| !character.is_ascii_alphanumeric())
+                .any(|word| WORDS.contains(&word))
+    })
 }
 
 pub(crate) fn pluralize<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
@@ -236,6 +254,31 @@ mod tests {
             r"$'a\u202eb\u2028c\u200bd\U000e0041'"
         );
         assert_eq!(sanitize_process_text("日本語 café 🎉"), "日本語 café 🎉");
+    }
+
+    #[test]
+    fn recognises_sensitive_paths() {
+        let project = Path::new("/root/token-service");
+        for path in [
+            "/etc/shadow",
+            "/etc/sudoers.d/admin",
+            "/home/a/.ssh/config",
+            "/home/a/.netrc",
+            "/backup/id_rsa",
+            "/root/token-service/.env",
+            "/root/token-service/config/api_token.txt",
+            "/srv/tls/server.key",
+        ] {
+            assert!(is_sensitive_path(Path::new(path), Some(project)), "{path}");
+        }
+        for path in [
+            "/etc/ld.so.cache",
+            "/usr/share/tokenizer.json",
+            "/home/a/secretary.txt",
+            "/root/token-service/src/main.rs",
+        ] {
+            assert!(!is_sensitive_path(Path::new(path), Some(project)), "{path}");
+        }
     }
 
     #[test]

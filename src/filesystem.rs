@@ -147,7 +147,7 @@ impl FilesystemObservation {
 
     pub(crate) fn sensitive_paths(&self) -> Vec<PathBuf> {
         self.all_paths()
-            .filter(|path| is_sensitive_path(path))
+            .filter(|path| is_sensitive_path(path, self.working_directory.as_deref()))
             .cloned()
             .collect()
     }
