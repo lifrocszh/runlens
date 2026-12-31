@@ -58,6 +58,15 @@ struct NetworkConnectionKey {
     remote: NetworkEndpoint,
 }
 
+/// In the order in which sockets are listed.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SocketKind {
+    Remote,
+    Local,
+    /// Listening, or a UDP socket that names a destination for each message.
+    Unconnected,
+}
+
 pub(crate) struct NetworkConnection {
     key: NetworkConnectionKey,
     pub(crate) state: String,
@@ -137,28 +146,42 @@ impl NetworkObservation {
         if self.connections.is_empty() {
             print_line!("  Network connections: none observed");
         } else {
-            let remote_count = self
-                .connections
-                .values()
-                .filter(|connection| connection.key.is_remote())
-                .count();
-            let local_count = self.connections.len() - remote_count;
+            let mut sockets = self.connections.values().collect::<Vec<_>>();
+            sockets.sort_by_key(|socket| socket.key.kind());
+            let count = |kind| {
+                sockets
+                    .iter()
+                    .filter(|socket| socket.key.kind() == kind)
+                    .count()
+            };
+            let remote_count = count(SocketKind::Remote);
+            let local_count = count(SocketKind::Local);
             print_line!("  Network connections:");
-            print_line!("    Connection count: {}", self.connections.len());
+            print_line!("    Connection count: {}", remote_count + local_count);
             print_line!("    Local connections: {local_count}");
             print_line!("    Remote connections: {remote_count}");
-            for connection in self.connections.values().take(MAX_DETAIL_ITEMS) {
-                let classification = if connection.key.is_remote() {
-                    "remote connection"
-                } else {
-                    "local connection"
+            print_line!(
+                "    Listening or unconnected sockets: {}",
+                count(SocketKind::Unconnected)
+            );
+            for connection in sockets.iter().take(MAX_DETAIL_ITEMS) {
+                let local = format_network_endpoint(&connection.key.local);
+                let endpoints = match connection.key.kind() {
+                    SocketKind::Unconnected => format!("{local} ({})", connection.state),
+                    kind => format!(
+                        "{local} -> remote {} ({}; {} connection)",
+                        format_network_endpoint(&connection.key.remote),
+                        connection.state,
+                        if kind == SocketKind::Remote {
+                            "remote"
+                        } else {
+                            "local"
+                        },
+                    ),
                 };
                 print_line!(
-                    "    - {} local {} -> remote {} ({}; {classification})",
-                    connection.key.protocol.label(),
-                    format_network_endpoint(&connection.key.local),
-                    format_network_endpoint(&connection.key.remote),
-                    connection.state,
+                    "    - {} local {endpoints}",
+                    connection.key.protocol.label()
                 );
                 let associated_processes = connection
                     .processes
@@ -181,12 +204,15 @@ impl NetworkObservation {
                     );
                 }
             }
+            if sockets.len() > MAX_DETAIL_ITEMS {
+                print_line!("    - ... {} more", sockets.len() - MAX_DETAIL_ITEMS);
+            }
         }
 
         let limits = if self.observation_limited {
-            "endpoints are sampled from process socket descriptors; short-lived sockets or restricted processes may be missed; payloads are not captured."
+            "endpoints are sampled from process socket descriptors; short-lived sockets or restricted processes may be missed; destinations of unconnected UDP sockets are not visible; payloads are not captured."
         } else {
-            "endpoints are sampled from process socket descriptors; short-lived sockets may be missed; payloads are not captured."
+            "endpoints are sampled from process socket descriptors; short-lived sockets may be missed; destinations of unconnected UDP sockets are not visible; payloads are not captured."
         };
         print_line!("  Network observation limits: {limits}");
     }
@@ -194,7 +220,7 @@ impl NetworkObservation {
     pub(crate) fn remote_connections(&self) -> Vec<&NetworkConnection> {
         self.connections
             .values()
-            .filter(|connection| connection.key.is_remote())
+            .filter(|connection| connection.key.kind() == SocketKind::Remote)
             .collect()
     }
 
@@ -214,8 +240,14 @@ impl NetworkConnection {
 }
 
 impl NetworkConnectionKey {
-    fn is_remote(&self) -> bool {
-        is_remote_address(&self.remote.address)
+    fn kind(&self) -> SocketKind {
+        if self.remote.port == 0 {
+            SocketKind::Unconnected
+        } else if is_remote_address(&self.remote.address) {
+            SocketKind::Remote
+        } else {
+            SocketKind::Local
+        }
     }
 }
 
@@ -451,6 +483,6 @@ mod tests {
             parse_network_socket(line, SocketProtocol::Tcp6, true).expect("line should parse");
         assert_eq!(inode, 4242);
         assert_eq!(socket.key.remote.address, "::ffff:127.0.0.1");
-        assert!(!socket.key.is_remote());
+        assert!(socket.key.kind() == SocketKind::Local);
     }
 }

@@ -1733,3 +1733,35 @@ fn reports_descriptor_paths_accurately() {
     assert!(!report.contains("path-only"), "{report}");
     assert!(!report.contains("in-memory"), "{report}");
 }
+
+#[cfg(unix)]
+#[test]
+fn listening_fixture() {
+    if std::env::var_os("RUNLENS_LISTENING_FIXTURE").is_none() {
+        return;
+    }
+    let listeners = (0..9)
+        .map(|_| TcpListener::bind(("0.0.0.0", 0)).expect("fixture should listen"))
+        .collect::<Vec<_>>();
+    let udp = UdpSocket::bind(("127.0.0.1", 0)).expect("UDP fixture should bind");
+    thread::sleep(Duration::from_millis(400));
+    drop((listeners, udp));
+}
+
+#[cfg(unix)]
+#[test]
+fn does_not_count_listening_sockets_as_connections() {
+    let output = runlens_with_env(
+        &fixture_args("listening_fixture"),
+        &[("RUNLENS_LISTENING_FIXTURE", "1")],
+    );
+
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    assert!(report.contains("Connection count: 0"), "{report}");
+    assert!(
+        report.contains("Listening or unconnected sockets: 10"),
+        "{report}"
+    );
+    assert!(report.contains("    - ... 2 more"), "{report}");
+}
