@@ -1817,6 +1817,17 @@ fn reports_no_limitations_for_a_program_without_open_files() {
     assert!(report.contains("Observation limitations: none"), "{report}");
 }
 
+#[cfg(unix)]
+#[test]
+fn reports_no_limitations_for_a_program_seen_while_exiting() {
+    // Several runs, because a sample has to fall into a short moment.
+    for _ in 0..40 {
+        let output = runlens(&["/bin/sleep", "0.02"]);
+        let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+        assert!(report.contains("Observation limitations: none"), "{report}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn first_thread_exits_fixture() {

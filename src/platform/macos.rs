@@ -235,7 +235,7 @@ fn read_process_info(pid: u32) -> Option<ProcessInfo> {
             .checked_mul(1_000_000)
             .and_then(|micros| micros.checked_add(bsd.pbi_start_tvusec)),
         state: match bsd.pbi_status {
-            5 => 'Z', // SZOMB
+            _ if is_exiting(&bsd) => 'Z',
             4 => 'T', // SSTOP
             3 => 'S', // SSLEEP
             _ => 'R',
@@ -314,11 +314,18 @@ fn list_fds(pid: u32) -> Option<(Vec<libproc::file_info::ProcFDInfo>, bool)> {
 }
 
 fn has_exited(pid: u32) -> bool {
-    const SZOMB: u32 = 5;
     match i32::try_from(pid).map(|pid| pidinfo::<BSDInfo>(pid, 1)) {
-        Ok(Ok(bsd)) => bsd.pbi_status == SZOMB,
+        Ok(Ok(bsd)) => is_exiting(&bsd),
         _ => !process_still_exists(pid),
     }
+}
+
+/// Whether the process is a zombie or about to become one. RunLens often sees the
+/// second state, because macOS announces the exit before the process is a zombie.
+fn is_exiting(bsd: &BSDInfo) -> bool {
+    const SZOMB: u32 = 5;
+    const PROC_FLAG_INEXIT: u32 = 4;
+    bsd.pbi_status == SZOMB || bsd.pbi_flags & PROC_FLAG_INEXIT != 0
 }
 
 /// Whether inspecting a descriptor just failed because it, or its process, is gone.
