@@ -1763,3 +1763,40 @@ fn does_not_count_listening_sockets_as_connections() {
     );
     assert!(report.contains("    - ... 2 more"), "{report}");
 }
+
+#[cfg(unix)]
+#[test]
+fn does_not_report_devices_as_files() {
+    let sandbox = TestDirectory::new("device");
+    let script = "exec 3< /dev/null; sleep 0.3";
+    let output = runlens_in(&sandbox.path, &["/bin/sh", "-c", script]);
+
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    let filesystem = report
+        .split("Filesystem:")
+        .nth(1)
+        .expect("filesystem section should exist");
+    assert!(!filesystem.contains("/dev/null"), "{report}");
+}
+
+#[cfg(unix)]
+#[test]
+fn observes_programs_that_exit_at_once() {
+    for _ in 0..10 {
+        let output = runlens(&["/bin/sh", "-c", "exit 0"]);
+        let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+        assert!(report.contains("Process count: 0"), "{report}");
+        assert!(report.contains("Surviving descendants: 0"), "{report}");
+        assert!(!report.contains("primary process unavailable"), "{report}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_no_limitations_for_a_program_without_open_files() {
+    let script = "exec 0<&- 1>&- 2>&-; /bin/sleep 0.3";
+    let output = runlens(&["/bin/sh", "-c", script]);
+
+    let report = String::from_utf8(output.stderr).expect("report should be UTF-8");
+    assert!(report.contains("Observation limitations: none"), "{report}");
+}

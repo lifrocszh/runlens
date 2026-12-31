@@ -26,6 +26,7 @@ const FREAD: u32 = 0x1;
 const FWRITE: u32 = 0x2;
 const S_IFMT: u16 = 0o170000;
 const S_IFDIR: u16 = 0o040000;
+const S_IFREG: u16 = 0o100000;
 const MAX_FDS: usize = 4096;
 
 // Apple libproc.h calls these interfaces private. Keep their ABI assumptions here.
@@ -131,40 +132,7 @@ impl ObservationBoundary for MacOsObservationBoundary {
     }
 
     fn file_descriptors(&self, pid: u32) -> Option<FileDescriptorSnapshot> {
-        let (fds, mut limited) = list_fds(pid)?;
-        let mut descriptors = Vec::new();
-        for fd in fds {
-            if !matches!(ProcFDType::from(fd.proc_fdtype), ProcFDType::VNode) {
-                continue;
-            }
-            let Ok(info) = pidfdinfo::<VnodeFdInfoWithPath>(pid as i32, fd.proc_fd) else {
-                limited = true;
-                continue;
-            };
-            let Some(length) = info.vnode.path.iter().position(|byte| *byte == 0) else {
-                limited = true;
-                continue;
-            };
-            let bytes = info.vnode.path[..length]
-                .iter()
-                .map(|byte| *byte as u8)
-                .collect::<Vec<_>>();
-            if bytes.is_empty() {
-                limited = true;
-                continue;
-            }
-            descriptors.push(FileDescriptor {
-                number: fd.proc_fd as u32,
-                path: PathBuf::from(OsString::from_vec(bytes)),
-                directory: info.vnode.stat.vst_mode & S_IFMT == S_IFDIR,
-                read: info.file.fi_openflags & FREAD != 0,
-                write: info.file.fi_openflags & FWRITE != 0,
-            });
-        }
-        Some(FileDescriptorSnapshot {
-            descriptors,
-            limited,
-        })
+        vnode_descriptors(pid, false)
     }
 
     fn network_snapshot(&self, pid: u32) -> Option<NetworkSnapshot> {
@@ -176,7 +144,7 @@ impl ObservationBoundary for MacOsObservationBoundary {
                 continue;
             }
             let Ok(info) = pidfdinfo::<SocketFDInfo>(pid as i32, fd.proc_fd) else {
-                limited = true;
+                limited |= !descriptor_closed();
                 continue;
             };
             let Some(record) = socket_record(&info) else {
@@ -199,9 +167,52 @@ impl ObservationBoundary for MacOsObservationBoundary {
     }
 }
 
+fn vnode_descriptors(pid: u32, include_devices: bool) -> Option<FileDescriptorSnapshot> {
+    let (fds, mut limited) = list_fds(pid)?;
+    let mut descriptors = Vec::new();
+    for fd in fds {
+        if !matches!(ProcFDType::from(fd.proc_fdtype), ProcFDType::VNode) {
+            continue;
+        }
+        let Ok(info) = pidfdinfo::<VnodeFdInfoWithPath>(pid as i32, fd.proc_fd) else {
+            limited |= !descriptor_closed();
+            continue;
+        };
+        // Devices, such as the terminal, are vnodes as well.
+        let file_type = info.vnode.stat.vst_mode & S_IFMT;
+        if !matches!(file_type, S_IFREG | S_IFDIR) && !include_devices {
+            continue;
+        }
+        let Some(length) = info.vnode.path.iter().position(|byte| *byte == 0) else {
+            limited = true;
+            continue;
+        };
+        let bytes = info.vnode.path[..length]
+            .iter()
+            .map(|byte| *byte as u8)
+            .collect::<Vec<_>>();
+        if bytes.is_empty() {
+            limited = true;
+            continue;
+        }
+        descriptors.push(FileDescriptor {
+            number: fd.proc_fd as u32,
+            path: PathBuf::from(OsString::from_vec(bytes)),
+            directory: file_type == S_IFDIR,
+            read: info.file.fi_openflags & FREAD != 0,
+            write: info.file.fi_openflags & FWRITE != 0,
+        });
+    }
+    Some(FileDescriptorSnapshot {
+        descriptors,
+        limited,
+    })
+}
+
 fn read_process_info(pid: u32) -> Option<ProcessInfo> {
     let pid_i32 = i32::try_from(pid).ok()?;
-    let bsd = pidinfo::<BSDInfo>(pid_i32, 0).ok()?;
+    // A non-zero argument includes zombies.
+    let bsd = pidinfo::<BSDInfo>(pid_i32, 1).ok()?;
     if bsd.pbi_pid != pid {
         return None;
     }
@@ -252,14 +263,12 @@ pub(crate) fn holds_terminal_master(pid: i32) -> bool {
     let Ok(pid) = u32::try_from(pid) else {
         return false;
     };
-    MacOsObservationBoundary
-        .file_descriptors(pid)
-        .is_some_and(|snapshot| {
-            snapshot
-                .descriptors
-                .iter()
-                .any(|descriptor| descriptor.path == Path::new("/dev/ptmx"))
-        })
+    vnode_descriptors(pid, true).is_some_and(|snapshot| {
+        snapshot
+            .descriptors
+            .iter()
+            .any(|descriptor| descriptor.path == Path::new("/dev/ptmx"))
+    })
 }
 
 fn process_still_exists(pid: u32) -> bool {
@@ -285,16 +294,39 @@ fn mach_to_nanos(ticks: u64, timebase: Option<(u32, u32)>) -> Option<u64> {
     u64::try_from(u128::from(ticks) * u128::from(numer) / u128::from(denom)).ok()
 }
 
+/// The process's open descriptors, and whether some are missing. A process that
+/// has exited has none.
 fn list_fds(pid: u32) -> Option<(Vec<libproc::file_info::ProcFDInfo>, bool)> {
+    let none = Some((Vec::new(), false));
     let pid_i32 = i32::try_from(pid).ok()?;
-    let bsd = pidinfo::<BSDInfo>(pid_i32, 0).ok()?;
-    if bsd.pbi_nfiles == 0 {
-        return Some((Vec::new(), false));
-    }
+    let Ok(bsd) = pidinfo::<BSDInfo>(pid_i32, 0) else {
+        return if has_exited(pid) { none } else { None };
+    };
     let requested = (bsd.pbi_nfiles as usize).saturating_add(16).min(MAX_FDS);
-    let fds = listpidinfo::<ListFDs>(pid_i32, requested).ok()?;
+    // An empty list is reported as an error without an error number.
+    unsafe { *libc::__error() = 0 };
+    let Ok(fds) = listpidinfo::<ListFDs>(pid_i32, requested) else {
+        let empty = std::io::Error::last_os_error().raw_os_error() == Some(0);
+        return if empty || has_exited(pid) { none } else { None };
+    };
     let limited = fds.len() == requested || bsd.pbi_nfiles as usize >= MAX_FDS;
     Some((fds, limited))
+}
+
+fn has_exited(pid: u32) -> bool {
+    const SZOMB: u32 = 5;
+    match i32::try_from(pid).map(|pid| pidinfo::<BSDInfo>(pid, 1)) {
+        Ok(Ok(bsd)) => bsd.pbi_status == SZOMB,
+        _ => !process_still_exists(pid),
+    }
+}
+
+/// Whether inspecting a descriptor just failed because it, or its process, is gone.
+fn descriptor_closed() -> bool {
+    matches!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EBADF | libc::ENOENT | libc::ESRCH)
+    )
 }
 
 fn socket_record(info: &SocketFDInfo) -> Option<SocketRecord> {
