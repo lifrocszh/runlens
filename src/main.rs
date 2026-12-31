@@ -22,7 +22,7 @@ use std::process::{Command, exit};
 use std::time::{Duration, Instant};
 
 use formatting::format_command;
-use observation::ProcessObservation;
+use observation::{ObservationBoundary, ProcessObservation};
 use platform::new_observation_boundary;
 use report::ExecutionReport;
 
@@ -37,6 +37,10 @@ fn main() {
 
     signals::install_handlers();
     let boundary = new_observation_boundary();
+    let own_descriptors = boundary
+        .file_descriptors(std::process::id())
+        .map(|snapshot| snapshot.descriptors)
+        .unwrap_or_default();
     let started = Instant::now();
     let child_pid = match Command::new(program).args(&args[1..]).spawn() {
         Ok(child) => child.id(),
@@ -50,7 +54,8 @@ fn main() {
     };
     signals::program_started();
     let own_peak_memory_kib = child::own_peak_memory_kib();
-    let mut observation = ProcessObservation::new(child_pid, &args, env::current_dir().ok());
+    let mut observation =
+        ProcessObservation::new(child_pid, &args, env::current_dir().ok(), own_descriptors);
     observation.observe(&boundary, true);
 
     let exit_watch = child::ExitWatch::new(child_pid);

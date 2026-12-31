@@ -154,6 +154,7 @@ impl ObservationBoundary for MacOsObservationBoundary {
                 continue;
             }
             descriptors.push(FileDescriptor {
+                number: fd.proc_fd as u32,
                 path: PathBuf::from(OsString::from_vec(bytes)),
                 directory: info.vnode.stat.vst_mode & S_IFMT == S_IFDIR,
                 read: info.file.fi_openflags & FREAD != 0,

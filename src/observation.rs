@@ -58,6 +58,7 @@ pub(crate) trait ObservationBoundary {
 }
 
 pub(crate) struct FileDescriptor {
+    pub(crate) number: u32,
     pub(crate) path: PathBuf,
     pub(crate) directory: bool,
     pub(crate) read: bool,
@@ -110,6 +111,7 @@ impl ProcessObservation {
         root_pid: u32,
         arguments: &[OsString],
         working_directory: Option<PathBuf>,
+        own_descriptors: Vec<FileDescriptor>,
     ) -> Self {
         Self {
             root_pid,
@@ -122,7 +124,7 @@ impl ProcessObservation {
             kernel_usage: None,
             orphan_usage: Vec::new(),
             kernel_peak_memory_kib: None,
-            filesystem: FilesystemObservation::new(working_directory),
+            filesystem: FilesystemObservation::new(working_directory, own_descriptors),
             network: NetworkObservation::new(),
             limitations: ObservationLimitations::default(),
             snapshot_complete: false,
@@ -753,7 +755,8 @@ mod tests {
     fn observe(snapshots: Vec<Vec<ProcessInfo>>) -> ProcessObservation {
         let count = snapshots.len();
         let boundary = Snapshots(RefCell::new(snapshots));
-        let mut observation = ProcessObservation::new(ROOT, &["root command".into()], None);
+        let mut observation =
+            ProcessObservation::new(ROOT, &["root command".into()], None, Vec::new());
         for index in 1..=count {
             observation.observe(&boundary, index < count);
         }

@@ -91,7 +91,12 @@ fn read_file_descriptor(fd_path: &Path) -> io::Result<Option<FileDescriptor>> {
         return Ok(None);
     }
     let (read, write) = read_fd_access(fd_path)?;
+    let number = fd_path
+        .file_name()
+        .and_then(|name| name.to_str()?.parse().ok())
+        .ok_or(io::ErrorKind::InvalidData)?;
     Ok(Some(FileDescriptor {
+        number,
         path: path_without_deleted_suffix(&target),
         directory: metadata.is_dir(),
         read,

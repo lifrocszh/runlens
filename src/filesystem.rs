@@ -2,10 +2,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::formatting::{is_sensitive_path, print_path_samples};
-use crate::observation::{ObservationBoundary, ProcessInfo};
+use crate::observation::{FileDescriptor, ObservationBoundary, ProcessInfo};
 
 pub(crate) struct FilesystemObservation {
     working_directory: Option<PathBuf>,
+    /// What RunLens itself was started with, such as redirected output. The
+    /// wrapped program inherits these without opening them.
+    inherited: HashMap<u32, PathBuf>,
     paths: BTreeMap<PathBuf, FileAccess>,
     directories: BTreeMap<PathBuf, FileAccess>,
     observed: bool,
@@ -26,9 +29,16 @@ enum PathArea {
 }
 
 impl FilesystemObservation {
-    pub(crate) fn new(working_directory: Option<PathBuf>) -> Self {
+    pub(crate) fn new(
+        working_directory: Option<PathBuf>,
+        own_descriptors: Vec<FileDescriptor>,
+    ) -> Self {
         Self {
             working_directory,
+            inherited: own_descriptors
+                .into_iter()
+                .map(|descriptor| (descriptor.number, descriptor.path))
+                .collect(),
             paths: BTreeMap::new(),
             directories: BTreeMap::new(),
             observed: false,
@@ -61,6 +71,9 @@ impl FilesystemObservation {
         self.paths_limited |= snapshot.limited;
 
         for descriptor in snapshot.descriptors {
+            if self.inherited.get(&descriptor.number) == Some(&descriptor.path) {
+                continue;
+            }
             let paths = if descriptor.directory {
                 &mut self.directories
             } else {

@@ -1650,3 +1650,28 @@ fn counts_cpu_of_orphans_that_exited() {
     );
     assert!(report.contains("Surviving descendants: 0"), "{report}");
 }
+
+#[cfg(unix)]
+#[test]
+fn does_not_attribute_redirected_output_to_the_wrapped_program() {
+    let sandbox = TestDirectory::new("redirect");
+    let workdir = sandbox.path.join("workdir");
+    fs::create_dir(&workdir).expect("working directory should be created");
+    let open = |name: &str| fs::File::create(sandbox.path.join(name)).expect("file should open");
+    let status = Command::new(env!("CARGO_BIN_EXE_runlens"))
+        .current_dir(&workdir)
+        .args(["/bin/sh", "-c", "exec 3> ../opened; sleep 0.3"])
+        .stdout(open("redirected-output"))
+        .stderr(open("redirected-report"))
+        .status()
+        .expect("runlens should start");
+
+    assert!(status.success());
+    let report = fs::read_to_string(sandbox.path.join("redirected-report"))
+        .expect("report should be readable");
+    assert!(!report.contains("redirected-"), "{report}");
+    assert!(
+        report.contains("activity outside working directory: 1 path(s)"),
+        "{report}"
+    );
+}
